@@ -20,8 +20,12 @@ gets only the response text while generator_output["response_ids"] holds the gen
 env verdict is "ok" (generator_output["env_metrics"]: judge_reason_ok = 1) lose max * ramp. Before the DAPO term.
 The code of both terms is postprocess.JudgePostprocessMixin (no torch / SkyRL imports: tested in checks/tests).
 
-Rollout log (judge.save_rollouts; rollout_log.py): every rollout and judge call on disk. The generator then gets
-postprocess.RolloutMetaMixin (step and sample index for each env); the driver writes the run's files first.
+Rollout log (judge.save_rollouts; rollout_log.py): every rollout and judge call on disk. The generator is then
+RolloutMetaGenerator, SkyRLGymGenerator with postprocess.RolloutMetaMixin (step and sample index for each env), built
+with the arguments of SkyRL's own get_generator; the driver writes the run's files first. Not a __class__ swap of
+SkyRL's generator: CPython refuses it ("object layout differs", because GeneratorInterface derives from abc.ABC,
+whose __slots__ = () puts the two classes on different base chains). checks/tests/so_openq_reward/test_skyrl_classes.py
+builds both classes against the real SkyRL and runs one generate + postprocess_generator_output.
 
 Run (inside the container, under ray; ./submit.sh does this):
     python -m skyrl_extensions.judge.entrypoint <skyrl overrides>
@@ -32,8 +36,10 @@ from dataclasses import dataclass
 
 import ray
 
+from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.config import AlgorithmConfig, make_config
 from skyrl.train.entrypoints.main_base import BasePPOExp
+from skyrl.train.generators.skyrl_gym_generator import SkyRLGymGenerator
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
@@ -49,6 +55,11 @@ class JudgeAlgorithmConfig(AlgorithmConfig):
 
 
 JudgeConfig = make_config(algorithm_cls=JudgeAlgorithmConfig)
+
+
+class RolloutMetaGenerator(RolloutMetaMixin, SkyRLGymGenerator):
+    # generate and _setup_env_extras: postprocess.RolloutMetaMixin, then SkyRLGymGenerator's
+    pass
 
 
 class JudgeTrainer(JudgePostprocessMixin, RayPPOTrainer):
@@ -68,11 +79,17 @@ class JudgeTrainer(JudgePostprocessMixin, RayPPOTrainer):
 
 class JudgeExp(BasePPOExp):
     def get_generator(self, cfg, tokenizer, inference_engine_client):
-        # With the rollout log on: each env learns its rollout's step and sample index (postprocess.RolloutMetaMixin)
-        generator = super().get_generator(cfg, tokenizer, inference_engine_client)
-        if rollout_log.enabled():
-            generator.__class__ = type("RolloutMeta" + type(generator).__name__, (RolloutMetaMixin, type(generator)), {})
-        return generator
+        # With the rollout log on: each env learns its rollout's step and sample index (postprocess.RolloutMetaMixin).
+        # The arguments are those of SkyRL's BasePPOExp.get_generator (the test compares them).
+        if not rollout_log.enabled():
+            return super().get_generator(cfg, tokenizer, inference_engine_client)
+        return RolloutMetaGenerator(
+            generator_cfg=cfg.generator,
+            skyrl_gym_cfg=cfg.environment.skyrl_gym,
+            inference_engine_client=inference_engine_client,
+            tokenizer=tokenizer,
+            policy_model_name=resolve_policy_model_name(cfg),
+        )
 
     def get_trainer(self, cfg, tracker, tokenizer, train_dataset, eval_dataset, inference_engine_client, generator, colocate_pg):
         return JudgeTrainer(
@@ -110,6 +127,8 @@ def main() -> None:
         raise ValueError("generator.batched=true runs the judge requests one at a time: set it to false")
     if cfg.trainer.algorithm.overlong_buffer_len > cfg.generator.sampling_params.max_generate_length:
         raise ValueError("trainer.algorithm.overlong_buffer_len is longer than max_generate_length")
+    if rollout_log.enabled() and cfg.generator.vision_language_generator:
+        raise ValueError("the rollout log (judge.save_rollouts) needs the text generator, not vision_language_generator")
     initialize_ray(cfg)
     ray.get(skyrl_entrypoint.remote(cfg))
 

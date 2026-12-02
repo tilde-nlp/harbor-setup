@@ -14,6 +14,12 @@ the GRPO advantage is computed from):
     3. the rollout log's trainer records (rollout_log.py), one per so_openq rollout.
 RolloutMetaMixin: gives every env its rollout's step, sample index and dataset index (extras["rollout_meta"]), so the
 env's log record and the trainer's carry the same id.
+
+What SkyRLGymGenerator hands the trainer (checked against /opt/SkyRL, test_skyrl_classes.py runs it): "rewards" is one
+per-token list per rollout (0 everywhere but the token where the env's reward sits) unless a custom chat template is set
+(then one float); single-step, so one non-zero entry at most. "trajectory_ids" is None except in step-wise training, so
+the (dataset index, sample) of a rollout comes from uids in order (trajectory_keys), which matches the env's
+TrajectoryID: prepare_generator_input emits n_samples_per_prompt rows per uid with repetition_id 0..n-1.
 """
 from skyrl_extensions.judge import rollout_log
 
@@ -39,6 +45,30 @@ def decoded(tokenizer, ids):
         return None
 
 
+def scalar_reward(reward):
+    """(reward, where) of one rollout's reward as SkyRL gives it: a float -> (it, None); a per-token list -> its one
+    non-zero value and that index (the last token when all are 0, where SkyRL puts a float reward). More than one
+    non-zero entry (several turns) has no single reward to correct: AssertionError."""
+    if not isinstance(reward, list):
+        return float(reward), None
+    nonzero = [i for i, r in enumerate(reward) if r != 0]
+    assert len(nonzero) <= 1, "the length and overlong terms need one reward per rollout, got {} non-zero per-token " \
+        "rewards (multi-turn?)".format(len(nonzero))
+    where = nonzero[0] if nonzero else len(reward) - 1
+    return (float(reward[where]) if reward else 0.0), where
+
+
+def with_reward(original, where, reward):
+    """The rollout's reward in SkyRL's form again: a float, or the per-token list with reward at the same token."""
+    if where is None:
+        return reward
+    if where < 0:
+        return original        # empty response: no token to put it on (SkyRL itself would fail on it)
+    out = [0.0] * len(original)
+    out[where] = reward
+    return out
+
+
 def trajectory_keys(generator_output, uids):
     """(dataset index, sample index) per rollout: the generator's trajectory ids, else uids in order."""
     tids = generator_output.get("trajectory_ids")
@@ -57,12 +87,13 @@ class JudgePostprocessMixin:
         from skyrl_extensions.judge.judges import SoOpenQ
 
         algo = self.cfg.trainer.algorithm
-        rewards_in = list(generator_output["rewards"])
+        skyrl_rewards = list(generator_output["rewards"])
         env_metrics = generator_output.get("env_metrics") or []
         dapo = algo.overlong_buffer_len > 0
-        if not rewards_in or not (env_metrics or dapo):
+        if not skyrl_rewards or not (env_metrics or dapo):
             return super().postprocess_generator_output(generator_output, uids, *args, **kwargs)
-        assert not isinstance(rewards_in[0], list), "the length and overlong terms need one reward per rollout"
+        rewards_in, where = zip(*(scalar_reward(r) for r in skyrl_rewards))
+        rewards_in = list(rewards_in)
 
         n_tokens = [len(ids) for ids in generator_output["response_ids"]]
         terms = SoOpenQ.length_terms(rewards_in, n_tokens, env_metrics) if env_metrics else [None] * len(rewards_in)
@@ -72,7 +103,7 @@ class JudgePostprocessMixin:
         overlong = [overlong_penalty(n, max_length, algo.overlong_buffer_len, algo.overlong_buffer_penalty_factor)
                     if dapo else 0.0 for n in n_tokens]
         rewards = [r - o for r, o in zip(rewards, overlong)]
-        generator_output["rewards"] = rewards
+        generator_output["rewards"] = [with_reward(orig, w, r) for orig, w, r in zip(skyrl_rewards, where, rewards)]
         self.all_metrics.update(metrics)
 
         if rollout_log.enabled():
