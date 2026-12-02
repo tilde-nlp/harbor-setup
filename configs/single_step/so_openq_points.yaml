@@ -44,7 +44,7 @@
 # Data (login node, in the container; the jsonl files are copied into data/so_openq_step2v4/ by hand):
 #   python -m skyrl_extensions.judge.dataset so_openq --out data/so_openq_points \
 #       --input so_openq=data/so_openq_step2v4/so_openq.step2v4.kept.jsonl
-# Judge model, in judge.model.hf_home (compute nodes are offline): Sparset/Thinklite-27B
+# Judge model, in judge.model.hf_home = this clone's hf/ (compute nodes are offline): Sparset/Thinklite-27B
 # Reward tests (login node):  ./check.sh selftest -k so_openq
 #
 #   ./submit.sh [--dry-run] configs/single_step/so_openq_points.yaml [key.path=value ...]
@@ -96,12 +96,12 @@ judge:
   base_url: null                          # or the URL(s) of servers that already run, with nodes: 0
   model:
     path: Sparset/Thinklite-27B           # hub id in model.hf_home, or a dir. Served as Thinklite-27B (the request's model)
-    hf_home: /scratch/project_465003062/environment/containers/fsdp-skyrl-harbor/hf   # SET: where Thinklite-27B was downloaded
+    hf_home: ${paths.hf_home}             # this clone's hf/: on LUMI .../containers/skyrl-training/hf/hub/models--Sparset--Thinklite-27B
   tp: 2                                   # 8 / tp = 4 servers per judge node; 27B in bf16 is ~54 GB
   port: 8100
-  # SET the reasoning parser Thinklite-27B was served with in the analysis (vLLM v0.24.0): the thinking must be
-  # apart from the JSON verdict. Left as SET_ME, vLLM refuses to start ("judge server died during startup").
-  vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser SET_ME"
+  # --reasoning-parser qwen3: as Thinklite-27B was served in the analysis (vLLM v0.24.0 on daugava). The thinking comes
+  # back apart from the JSON verdict (message.reasoning_content), which the rollout log stores as each call's reasoning.
+  vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser qwen3"
   temperature: 0.6                        # the analysis' Thinklite settings (so_openq_reward JudgeSettings)
   extra_body: {top_p: 0.95, top_k: 20, reasoning_effort: medium}   # sent as given; nothing else is added
   max_tokens: 16384                       # per call: the thinking plus the JSON

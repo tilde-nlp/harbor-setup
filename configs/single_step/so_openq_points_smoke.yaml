@@ -16,15 +16,16 @@
 #   steps           6 (was 88): 96 prompts. Expect ~16 min start-up, then per step the longest rollout (up to ~5 min
 #                   at the 8,192 cap) plus judging. The job may hit the 3 h limit before step 6: the exports
 #                   below are what it leaves.
-#   HF exports      every 2 steps: global_step_2, 4, 6 (was every 25). Each is the full model; check disk.
-#   checkpoints     as in the full run (ckpt_interval 25): none during the run, but SkyRL saves a full FSDP
-#                   checkpoint after the last step (hundreds of GB). To skip it: skyrl.trainer.ckpt_interval=-1
+#   HF exports      every 2 steps: global_step_2, 4, 6 (full run: every 10). Each is the full model; check disk.
+#   checkpoints     ckpt_interval 25 (full run: 10; in 6 steps the two are the same): none during the run, but
+#                   SkyRL saves a full FSDP checkpoint after the last step (hundreds of GB). To skip it:
+#                   skyrl.trainer.ckpt_interval=-1
 #   names           project so_openq_points_smoke: its own export and checkpoint dirs.
 #
 # What to look at: environment/judge_reason_* (failed_call 0), judge_correct, judge_n, judge_calls, judge_seconds,
 # so_openq_length_ramp, so_openq_reward_final, and policy/* for step 1-2 (./check.sh run <run dir>).
-# Data and judge model: as in so_openq_points.yaml (data/so_openq_points/train.parquet; Sparset/Thinklite-27B), and
-# judge.vllm_args needs the reasoning parser there too (SET_ME).
+# Data and judge model: as in so_openq_points.yaml (data/so_openq_points/train.parquet; Sparset/Thinklite-27B in this
+# clone's hf/, served with --reasoning-parser qwen3).
 #
 # Rollout log: previous_runs/rollouts/so_openq_points_smoke/; after the job: python tools/so_openq_verify.py <that dir>
 #
@@ -77,12 +78,12 @@ judge:
   base_url: null                          # or the URL(s) of servers that already run, with nodes: 0
   model:
     path: Sparset/Thinklite-27B           # hub id in model.hf_home, or a dir. Served as Thinklite-27B (the request's model)
-    hf_home: /scratch/project_465003062/environment/containers/fsdp-skyrl-harbor/hf   # SET: where Thinklite-27B was downloaded
+    hf_home: ${paths.hf_home}             # this clone's hf/: on LUMI .../containers/skyrl-training/hf/hub/models--Sparset--Thinklite-27B
   tp: 2                                   # 8 / tp = 4 servers per judge node; 27B in bf16 is ~54 GB
   port: 8100
-  # SET the reasoning parser Thinklite-27B was served with in the analysis (vLLM v0.24.0): the thinking must be
-  # apart from the JSON verdict. Left as SET_ME, vLLM refuses to start ("judge server died during startup").
-  vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser SET_ME"
+  # --reasoning-parser qwen3: as Thinklite-27B was served in the analysis (vLLM v0.24.0 on daugava). The thinking comes
+  # back apart from the JSON verdict (message.reasoning_content), which the rollout log stores as each call's reasoning.
+  vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser qwen3"
   temperature: 0.6                        # the analysis' Thinklite settings (so_openq_reward JudgeSettings)
   extra_body: {top_p: 0.95, top_k: 20, reasoning_effort: medium}   # sent as given; nothing else is added
   max_tokens: 16384                       # per call: the thinking plus the JSON
@@ -160,9 +161,9 @@ skyrl:
     eval_batch_size: 4                    # [SkyRL default: 1024]
     eval_before_train: false              # [SkyRL default: true]
     eval_interval: -1                     # [SkyRL default: 5]
-    ckpt_interval: 25                     # [SkyRL default: 10] full FSDP checkpoint, hundreds of GB each; one kept
+    ckpt_interval: 25                     # [SkyRL default: 10] full run: 10; in 6 steps no difference (only the final save)
     max_ckpts_to_keep: 1                  # [SkyRL default: -1]
-    hf_save_interval: 2                   # [SkyRL default: -1] smoke: HF export at 2, 4, 6 (so_openq_points: 25)
+    hf_save_interval: 2                   # [SkyRL default: -1] smoke: HF export at 2, 4, 6 (so_openq_points: 10)
     resume_mode: null                     # [SkyRL default: latest]
     ckpt_path: ${paths.ckpts}/${skyrl.trainer.project_name}_${derived.served_name}_ckpt
     export_path: ${paths.exports}/${skyrl.trainer.project_name}
