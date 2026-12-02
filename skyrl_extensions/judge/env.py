@@ -13,6 +13,11 @@ Modelled on SkyRL's examples/train/llm_as_a_judge/llm_judge_env.py. What is diff
     one client per server            shared by all env instances; requests go round-robin over the servers.
     a judge per row                  reward_spec.judge of the dataset row names its judge (judges.py), so one run
                                      can mix datasets that are graded differently; judge.name is the default.
+    pipeline judges                  a judge with several calls per completion (judges.py SoOpenQ, pipeline = True)
+                                     runs as a coroutine on one event loop thread of the process, with one
+                                     AsyncOpenAI client per server, round-robin; the same JUDGE_* settings. Its
+                                     calls that still fail after their tries give the package's failed_call_reward
+                                     (0), are counted (environment/judge_reason_failed_call) and logged.
     settings come from the config's `judge:` section, as JUDGE_* variables (launch/render.py -> job.env).
     SkyRL's typed env config has fields only for its own example (environment.skyrl_gym.llm_as_a_judge), so
     it is not used.
@@ -34,7 +39,13 @@ Logged per step, mean over the trajectories (environment/<name>):
                         a collection of datasets, and the mean over all of them hides which one moves
     rule_reward, judge_rule_agree   only for judges with a rule (gsm8k): the rule-based reward of the same
                         completions, and how often judge and rule agree on reward > 0
+    rollout log         judge.save_rollouts: every so_openq rollout and judge call on disk (rollout_log.py)
+    so_openq (pipeline) judge_reason_{precheck,no_answer,failed_call,wrong,ok} (shares, sum 1), judge_calls and
+                        judge_retries per completion, judge_format_ok (answers found), judge_correct (answers
+                        judged), judge_n and judge_chunks (correct answers); judge_seconds is the whole pipeline.
+                        judge_reason_failed_call should be 0: each case is a line of judge_unparsed.jsonl.
 """
+import asyncio
 import glob
 import itertools
 import json
@@ -46,6 +57,7 @@ import urllib.request
 
 from skyrl_gym.envs.base_text_env import BaseTextEnv, BaseTextEnvStepOutput
 
+from skyrl_extensions.judge import rollout_log
 from skyrl_extensions.judge.judges import JUDGES
 
 TRUNCATION_MARKER = "\n[... truncated ...]\n"
@@ -95,6 +107,10 @@ class JudgeClient:
         self.max_tokens = int(env.get("JUDGE_MAX_TOKENS", "1024"))
         self.max_chars = int(env.get("JUDGE_MAX_CHARS", "60000"))
         self.extra_body = json.loads(env.get("JUDGE_EXTRA_BODY") or "{}")
+        if env.get("JUDGE_REWARD") not in (None, "", "{}"):   # judge.reward (so_openq): bad values fail now
+            from skyrl_extensions.judge.judges import SoOpenQ
+            settings, length = SoOpenQ.config()
+            print("so_openq reward: {} | {}".format(settings, length), flush=True)
 
         self.urls = server_urls(wait_s)
         for url in self.urls:   # fail now, not in the first rollout: wrong address, wrong model name
@@ -106,6 +122,8 @@ class JudgeClient:
                                timeout=float(env.get("JUDGE_TIMEOUT_S", "300")), max_retries=int(env.get("JUDGE_RETRIES", "4")))
                         for u in self.urls]
         self._next = itertools.count()
+        self._loop = None
+        self._async_judge = None
         self._unparsed_shown = 0
         self._unparsed_lock = threading.Lock()
         self.unparsed_path = os.path.join(env["RUN_DIR"], "judge_unparsed.jsonl") if env.get("RUN_DIR") else None
@@ -141,6 +159,43 @@ class JudgeClient:
             self.log_unparsed(r, resp, text, e)
             return None, text
 
+    def run_pipeline(self, r, judge):
+        """A pipeline judge (judge.ascore) on the shared event loop -> (reward, metrics, the package's output).
+        Called from env threads."""
+        with _lock:
+            if self._loop is None:
+                self._loop = asyncio.new_event_loop()
+                threading.Thread(target=self._loop.run_forever, name="judge-pipeline", daemon=True).start()
+                self._async_judge = RoundRobinJudge(self, self._loop)
+        reward, metrics, out = asyncio.run_coroutine_threadsafe(judge.ascore(r, self._async_judge), self._loop).result()
+        if out.get("failed_calls"):
+            self.log_failed(r, out)
+        return reward, metrics, out
+
+    def log_failed(self, r, out):
+        """A pipeline judge call still invalid after its tries: one line in $RUN_DIR/judge_unparsed.jsonl."""
+        if self._unparsed_shown < 5:
+            self._unparsed_shown += 1
+            print("judge calls failed {} (reward {}): {}".format(out["failed_calls"], out["reward"], json.dumps(
+                [t for c in out["judge_log"] for t in c["tries"] if t.get("error")][-1:], ensure_ascii=False)[:500]), flush=True)
+        if not self.unparsed_path:
+            return
+        extras = r["extras"]
+        row = {
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "uuid": (extras.get("extra_info") or {}).get("uuid"),
+            "data_source": extras.get("data_source"),
+            "failed_calls": out["failed_calls"],
+            "judge_log": [{"call": c["call"], "tries": [{"attempt": t["attempt"], "error": t.get("error"),
+                                                         "reply": (t.get("reply") or "")[:2000]} for t in c["tries"]]}
+                          for c in out["judge_log"] if c["call"] in out["failed_calls"]],
+            "completion_chars": len(r["completion"]),
+            "completion": truncate(r["completion"], 20000),
+        }
+        with self._unparsed_lock:
+            with open(self.unparsed_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
     def log_unparsed(self, r, resp, text, error):
         """One line per reply that did not fit the schema (reward 0): $RUN_DIR/judge_unparsed.jsonl."""
         if not self.unparsed_path:
@@ -162,6 +217,53 @@ class JudgeClient:
         with self._unparsed_lock:
             with open(self.unparsed_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+class RoundRobinJudge:
+    """The so_openq_reward judge interface (async complete(messages, response_format) -> reply content) over every
+    judge server, with the client's JUDGE_* settings: model = JUDGE_SERVED_NAME, temperature, max_tokens,
+    extra_body (top_p, top_k, reasoning_effort, ... sent as given), timeout. One AsyncOpenAI client per server."""
+
+    def __init__(self, client, loop):
+        from openai import AsyncOpenAI
+
+        from skyrl_extensions.judge.so_openq_reward import JudgeSettings, OpenAIJudge
+
+        env = os.environ
+        extra = dict(client.extra_body)
+        top_p = extra.pop("top_p", 1.0)
+        self.judges = []
+        for url in client.urls:
+            s = JudgeSettings(base_url=url, model=client.model, api_key=env.get("JUDGE_API_KEY", "EMPTY"),
+                              temperature=client.temperature, top_p=top_p,
+                              top_k=None, reasoning_effort=None,   # None: only what judge.extra_body says is sent
+                              max_tokens=client.max_tokens, timeout=float(env.get("JUDGE_TIMEOUT_S", "300")), extra_body=extra)
+            http = AsyncOpenAI(base_url=url, api_key=s.api_key, timeout=s.timeout, max_retries=int(env.get("JUDGE_RETRIES", "4")))
+            self.judges.append(OpenAIJudge(s, client=http))
+        self._next = itertools.count()
+
+    async def complete(self, messages, response_format):
+        """-> (reply content, meta): the reasoning text (the server's separate field when a reasoning parser is on),
+        tokens, seconds, finish reason, server. The package keeps meta in each try's log (rollout log only)."""
+        j = self.judges[next(self._next) % len(self.judges)]
+        start = time.monotonic()
+        try:
+            resp = await j.client.chat.completions.create(**j.request(messages, response_format))
+        except Exception as e:
+            try:
+                e.meta = {"seconds": round(time.monotonic() - start, 3), "server": j.s.base_url}
+            except Exception:  # noqa: BLE001 - an exception type without attributes: no meta
+                pass
+            raise
+        choice, usage = resp.choices[0], resp.usage
+        details = getattr(usage, "completion_tokens_details", None)
+        return choice.message.content or "", {
+            "reasoning": getattr(choice.message, "reasoning_content", None) or getattr(choice.message, "reasoning", None),
+            "finish_reason": choice.finish_reason,
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "reasoning_tokens": getattr(details, "reasoning_tokens", None),
+            "seconds": round(time.monotonic() - start, 3), "server": j.s.base_url}
 
 
 _client = None
@@ -196,8 +298,17 @@ class JudgeEnv(BaseTextEnv):
         r = {"prompt": self.prompt, "completion": action, "shown": truncate(action, client.max_chars), "extras": self.extras}
         metrics = {"judge_unparsed": 0.0, "judge_skipped": 0.0}
 
-        reward = 0.0 if not action.strip() else judge.precheck(r)
-        if reward is not None:
+        if getattr(judge, "pipeline", False):
+            start = time.monotonic()
+            reward, extra, out = client.run_pipeline(r, judge)
+            metrics["judge_seconds"] = time.monotonic() - start
+            if rollout_log.enabled():
+                rollout_log.write_rollout(self.extras, self.prompt, action, lambda: judge.record(out, judge.config()[0]),
+                                          round(metrics["judge_seconds"], 3))
+            metrics["judge_skipped"] = float(extra["judge_calls"] == 0)
+            metrics.update(extra)
+            reward = float(reward)
+        elif (reward := 0.0 if not action.strip() else judge.precheck(r)) is not None:
             metrics["judge_skipped"] = 1.0
         else:
             start = time.monotonic()

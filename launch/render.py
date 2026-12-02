@@ -335,6 +335,8 @@ def check(c):
                  JUDGE_ENTRYPOINT, HARBOR_JUDGE_ENTRYPOINT))
         need(not lookup(c, "skyrl.generator.batched", False),
              "generator.batched=true runs the judge requests one at a time: set it to false")
+        need(not j.get("save_rollouts") or entry == JUDGE_ENTRYPOINT,
+             "judge.save_rollouts: only with entrypoint.module={} (the so_openq rollout log)".format(JUDGE_ENTRYPOINT))
     else:
         need(not judged, "environment.env_class=judge needs a judge: section (configs/REFERENCE.yaml)")
     if errors:
@@ -439,6 +441,10 @@ def write_run_dir(c, args):
             "JUDGE_MAX_TOKENS": j["max_tokens"],
             "JUDGE_MAX_CHARS": j["max_chars"],
             "JUDGE_EXTRA_BODY": json.dumps(j.get("extra_body") or {}),
+            "JUDGE_REWARD": json.dumps(j.get("reward") or {}),   # so_openq reward settings (judges.py SoOpenQ)
+            # rollout log (skyrl_extensions/judge/rollout_log.py): one directory per project, kept across resubmissions
+            "JUDGE_ROLLOUTS_DIR": os.path.join(p["runs"], "rollouts", c["skyrl"]["trainer"]["project_name"])
+                                  if j.get("save_rollouts") else "",
             "JUDGE_TIMEOUT_S": j["timeout_s"],
             "JUDGE_STARTUP_TIMEOUT_S": j["startup_timeout_s"],
         })

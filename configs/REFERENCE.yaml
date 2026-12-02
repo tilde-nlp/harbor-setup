@@ -127,6 +127,15 @@ judge:                            # judge configs only (entrypoint skyrl_extensi
   max_chars: 20000                # completions longer than this are cut (head 2/3 + tail 1/3) in the judge prompt
   timeout_s: 600                  # per request; then retried (4x, backoff), then the run fails
   startup_timeout_s: 1800         # staging + vLLM start of the judge servers
+  # reward: {}                    optional, judge so_openq only (judges.py SoOpenQ): bins, reasoning_penalty,
+  #   format_penalty, correctness_rule, failed_call_reward, length_penalty {max, start, end, applies_to: all |
+  #   correct (no default: "all" makes rewards negative, down to -max)}. Omitted keys keep
+  #   the so_openq_reward package defaults; the length penalty is off unless set. Example:
+  #   configs/single_step/so_openq_points.yaml
+  # save_rollouts: false            optional, judge so_openq only: every rollout and judge call to
+  #   <paths.runs>/rollouts/<skyrl.trainer.project_name>/step_NNNNNN.jsonl.gz (skyrl_extensions/judge/rollout_log.py;
+  #   the same directory across resubmissions, linked from each run dir). Tools: tools/so_openq_show.py,
+  #   tools/so_openq_verify.py
   # Also set: skyrl.environment.env_class: judge, skyrl.generator.batched: false (render.py checks),
   # skyrl.environment.skyrl_gym.max_env_workers = judge requests in flight, and for long prompts
   # skyrl.trainer.max_prompt_length (default 512: longer prompts are dropped at load time)

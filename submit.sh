@@ -14,7 +14,7 @@
 # 4. sbatch launch/job.sbatch <run dir>; Slurm output goes to <run dir>/slurm-<jobid>.out
 #
 # Examples:
-#   ./submit.sh configs/single_step/gsm8k.yaml
+#   ./submit.sh configs/single_step/legacy/gsm8k.yaml
 #   ./submit.sh configs/benchmark/fullctx_3n.yaml env.NCCL_NET=Socket env.NCCL_DEBUG=WARN
 #   ./submit.sh configs/pregen/grpo_bs5.yaml skyrl.trainer.resume_mode=latest slurm.time=06:00:00
 set -euo pipefail

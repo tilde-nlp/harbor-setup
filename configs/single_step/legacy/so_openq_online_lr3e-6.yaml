@@ -63,7 +63,7 @@
 #       --input so_openq=data/so_openq_online/so_openq.online.queries.jsonl
 # Judge model, in hf/ (compute nodes are offline):  Qwen/Qwen3-30B-A3B-Thinking-2507 in judge.model.hf_home
 #
-#   ./submit.sh [--dry-run] configs/single_step/so_openq_online_lr1e-5.yaml [key.path=value ...]
+#   ./submit.sh [--dry-run] configs/single_step/legacy/so_openq_online_lr3e-6.yaml [key.path=value ...]
 #   after a time-out or a hang:  ... skyrl.trainer.resume_mode=latest
 #
 # Self-contained. Meaning of every key and SkyRL's defaults: configs/REFERENCE.yaml.

@@ -2,7 +2,7 @@
 Datasets for the judge env: the rows SkyRL's PromptDataset reads (prompt, env_class, reward_spec, extra_info).
 Compute nodes are offline: run this on a login node, inside the container.
 
-gsm8k: the parquet files of configs/single_step/gsm8k.yaml with the train rows switched to the judge env.
+gsm8k: the parquet files of configs/single_step/legacy/gsm8k.yaml with the train rows switched to the judge env.
 The validation rows keep env_class "gsm8k": evaluation stays rule-based, independent of the judge.
 
     python -m skyrl_extensions.judge.dataset gsm8k --src data --out data/gsm8k_judge
@@ -25,6 +25,14 @@ judge (reward_spec.judge), so datasets graded by different judges can be mixed i
                     user message, and the tool is only listed in responses_create_params.tools, which is not
                     read (a single generation cannot run a tool; the offline pipeline put the tool description
                     into a system message itself).
+
+so_openq: rows for the judge "so_openq" (judges.py SoOpenQ, the answer_points reward) from the Step 2 v4 file,
+whose rows carry their points and answer format (data/so_openq_step2v4/so_openq.step2v4.kept.jsonl: 5,686 rows).
+Each row keeps them in reward_spec: points (= points_final), answer_format, ground_truth (= expected_answer, only
+for reading). Rows with a drop_reason (the .all file) are refused: train on the kept file.
+
+    python -m skyrl_extensions.judge.dataset so_openq --out data/so_openq_points \
+        --input so_openq=data/so_openq_step2v4/so_openq.step2v4.kept.jsonl [--val-size 0] [--append]
 """
 import argparse
 import json
@@ -77,12 +85,52 @@ def science(args):
         cut = len(rows) - args.val_size
         print("{}: {} train + {} validation rows as '{}', judge {}".format(path, cut, args.val_size, name, args.judge))
         train, val = train + rows[:cut], val + rows[cut:]
+    save(args, train, val)
+
+
+def save(args, train, val):
     for name, rows in (("train.parquet", train), ("validation.parquet", val)):
         path = os.path.join(args.out, name)
         if args.append and os.path.exists(path):
             rows = pq.read_table(path).to_pylist() + rows
         if rows:
             write(rows, path)
+
+
+def so_openq_row(rec, name, where):
+    """One Step 2 v4 record -> the SkyRL row; its points and answer format go into reward_spec."""
+    where = "{} ({})".format(where, rec.get("uuid"))
+    assert not rec.get("drop_reason"), "{}: drop_reason {!r}: use the kept file".format(where, rec["drop_reason"])
+    points = rec.get("points_final")
+    assert points and all(isinstance(p, str) and p for p in points), where + ": no points_final"
+    assert isinstance(rec.get("answer_format"), str) and rec["answer_format"], where + ": no answer_format"
+    prompt = [{"role": m["role"], "content": m["content"]} for m in rec["prompt"]]
+    assert prompt and all(isinstance(m["content"], str) for m in prompt), where + ": prompt is not text messages"
+    return {
+        "data_source": name,
+        "prompt": prompt,
+        "env_class": ENV,
+        "reward_spec": {"method": "judge", "judge": "so_openq", "ground_truth": str(rec["expected_answer"]),
+                        "points": list(points), "answer_format": rec["answer_format"]},
+        "extra_info": {"uuid": str(rec["uuid"]), "category": str(rec.get("category", ""))},
+    }
+
+
+def so_openq(args):
+    train, val = [], []
+    for item in args.input:
+        name, _, path = item.rpartition("=")
+        name = name or os.path.basename(path).rsplit(".jsonl", 1)[0]
+        rows = []
+        with open(path) as f:
+            for i, line in enumerate(f):
+                rec = json.loads(line)
+                rows.append(so_openq_row(rec, name, "{} record {}".format(path, i)))
+        assert 0 <= args.val_size < len(rows), "--val-size {} with {} records in {}".format(args.val_size, len(rows), path)
+        cut = len(rows) - args.val_size
+        print("{}: {} train + {} validation rows as '{}', judge so_openq".format(path, cut, args.val_size, name))
+        train, val = train + rows[:cut], val + rows[cut:]
+    save(args, train, val)
 
 
 def main():
@@ -98,9 +146,14 @@ def main():
     s.add_argument("--out", required=True)
     s.add_argument("--val-size", type=int, default=200)
     s.add_argument("--drop-system", action="store_true")
+    o = sub.add_parser("so_openq")
+    o.add_argument("--input", required=True, nargs="+", help="[NAME=]FILE.jsonl: Step 2 v4 rows (points_final, answer_format)")
+    o.add_argument("--append", action="store_true", help="add to the parquet files already in --out")
+    o.add_argument("--out", required=True)
+    o.add_argument("--val-size", type=int, default=0)
     args = p.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    {"gsm8k": gsm8k, "science": science}[args.task](args)
+    {"gsm8k": gsm8k, "science": science, "so_openq": so_openq}[args.task](args)
 
 
 if __name__ == "__main__":

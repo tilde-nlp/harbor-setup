@@ -13,11 +13,11 @@
 #
 # Data (login node, in the container; needs data/train.parquet of gsm8k.yaml):
 #   python -m skyrl_extensions.judge.dataset gsm8k --src data --out data/gsm8k_judge
-# Judge model: the one of the science task (configs/single_step/so_openq_judge.yaml), served the same way, so
+# Judge model: the one of the science task (configs/single_step/legacy/so_openq_judge.yaml), served the same way, so
 # this run also tests that server. Must be in hf/ (compute nodes are offline):
 #   google/gemma-4-31B-it, already in judge.model.hf_home
 #
-#   ./submit.sh [--dry-run] configs/single_step/gsm8k_judge.yaml [key.path=value ...]
+#   ./submit.sh [--dry-run] configs/single_step/legacy/gsm8k_judge.yaml [key.path=value ...]
 #
 # Self-contained. Meaning of every key and SkyRL's defaults: configs/REFERENCE.yaml.
 # SkyRL keys not listed keep the default; [SkyRL default: X] marks a value changed from it.

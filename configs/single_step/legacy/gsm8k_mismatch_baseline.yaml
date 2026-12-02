@@ -1,8 +1,10 @@
-# gsm8k, single-step RL: prompt -> completion -> rule-based reward (skyrl-gym gsm8k env).
-# 2 policy nodes (FSDP, SP=4, DP=4) + 2 vLLM nodes (TP=4, 4 engines). GRPO, no KL, no reference model.
-# Data: python /opt/SkyRL/examples/train/gsm8k/gsm8k_dataset.py --output_dir <paths.data>
+# gsm8k train/inference log-prob mismatch, run 1 of 2: baseline, no correction.
+# = gsm8k.yaml + sampling pinned to the untruncated distribution + logprobs. Run 2: gsm8k_mismatch_opc.yaml.
+# Both log policy/rollout_train_logprobs_abs_diff_* and policy/minibatch_rollout_logprobs_abs_diff_*.
+# With train_batch_size == policy_mini_batch_size there is one optimizer step per batch: pure
+# trainer-vs-vLLM mismatch, no staleness. SP ablation (SP adds mismatch): layout.sp=1 (DP=16) or layout.sp=2
 #
-#   ./submit.sh [--dry-run] configs/single_step/gsm8k.yaml [key.path=value ...]
+#   ./submit.sh [--dry-run] configs/single_step/legacy/gsm8k_mismatch_baseline.yaml [key.path=value ...]
 #
 # Self-contained. Meaning of every key and SkyRL's defaults: configs/REFERENCE.yaml.
 # SkyRL keys not listed keep the default; [SkyRL default: X] marks a value changed from it.
@@ -94,7 +96,7 @@ skyrl:
     log_path: ${paths.logs}
     logger: console                       # [SkyRL default: wandb]
     project_name: gsm8k
-    run_name: ${skyrl.trainer.project_name}_lumi_${derived.num_nodes}n_${derived.served_name}_sp${layout.sp}_dp${derived.dp}
+    run_name: ${skyrl.trainer.project_name}_lumi_${derived.num_nodes}n_${derived.served_name}_sp${layout.sp}_dp${derived.dp}_opc0
 
   generator:
     inference_engine:
@@ -108,4 +110,7 @@ skyrl:
     n_samples_per_prompt: 4               # [SkyRL default: 5]
     sampling_params:
       max_generate_length: 2048           # [SkyRL default: 1024] per LLM call
-      temperature: 1.0
+      temperature: 1.0                    # pinned: any truncation or temperature != 1 on the vLLM side
+      top_p: 1.0                          # is a systematic mismatch, not a kernel/precision effect
+      top_k: -1
+      logprobs: 0                         # [SkyRL default: 1] sampled token's log-prob, no extras

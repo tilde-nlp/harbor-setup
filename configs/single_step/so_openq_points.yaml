@@ -1,0 +1,210 @@
+# so_openq POINTS: on-policy single-step GRPO on the 5,686 Step 2 v4 prompts (data/so_openq_step2v4/
+# so_openq.step2v4.kept.jsonl), reward from the answer_points so_openq reward (judge "so_openq": skyrl_extensions/
+# judge/judges.py SoOpenQ -> skyrl_extensions/judge/so_openq_reward, HANDOFF.md there), 0..1:
+#   precheck (repetition) -> answer in the row's answer_format -> up to 3 correctness calls against the row's points, one
+#   after another (all 3 must say correct: stops at the first that does not) -> one chunk call per 16,000 characters of the response -> bin of the major issues n.
+#   R_env = 0 for precheck / no answer / wrong answer / failed call, otherwise (judge.reward below)
+#   R_env = 1 - reasoning_penalty[n: 0 | 1-2 | 3-5 | 6+ = 0 | 0.3 | 0.45 | 0.6] - 0.1 (only \boxed{} / <final_answer>
+#       held the answer)
+#   R = R_env - 0.2 * clamp((L - 4,096) / (61,440 - 4,096), 0, 1) for EVERY rollout (length_penalty.applies_to: all),
+#       L = generated tokens of the response. Highest 1.0, lowest correct 0.1, wrong 0 down to -0.2 (at the cap).
+#   The length term is applied by the trainer (real token count): environment/reward_so_openq is before it,
+#   environment/so_openq_reward_final after it; environment/so_openq_length_ramp.
+#   With grpo_norm_by_std, a group of 8 wrong answers whose lengths differ past 4,096 tokens is no longer a zero-
+#   variance group: the small length differences are divided by their own small std, so such a group gets
+#   full-size advantages for being shorter.
+#   0 judge calls for precheck / no answer, 1-3 for a wrong answer, 3 + chunks for a correct one (on the 41 parity
+#   rollouts 1.66 per rollout, was 3.17 with all 3 runs every time). A correct answer waits for 3 calls in a row.
+# Judge: Sparset/Thinklite-27B, the analysis settings: temperature 0.6, top_p 0.95, top_k 20, reasoning_effort
+# medium, 16,384 output tokens per call, 3 tries per call (the package's), structured outputs.
+# Training settings copied unchanged from legacy/so_openq_online_lr3e-6.yaml, the on-policy run 20261116-150709-
+# so_openq_online_lr3e-6 (that file as committed at 15:02 that day): lr 3e-6 with 3 warmup steps, KL in the loss
+# (use_kl_loss, kl_loss_coef 0.001, k3; use_kl_in_reward false: no KL term in the reward), layout, batch 64 x 8,
+# generation cap 61,440. Its comments still say lr 1e-5 in places: the value is 3e-6.
+#
+# Different from legacy/so_openq_online_lr3e-6.yaml:
+#   data            data/so_openq_points/train.parquet, 5,686 rows; each row carries its points
+#                   (reward_spec.points = points_final) and answer format (reward_spec.answer_format).
+#   steps           88 = floor(5,686 / 64).
+#   judge           so_openq / Thinklite-27B (was science / Qwen3-30B-A3B-Thinking-2507), 2 nodes (was 1).
+#                   NOT MEASURED: a dense 27B judge and ~3-4 calls per rollout (was 1). Watch environment/
+#                   judge_seconds and the step time of the first steps; add judge nodes if judging sets the pace.
+#   judge context   --max-model-len 65536: a chunk is <= 16,000 characters; plus the prompt and 16,384 output
+#                   tokens. judge.max_chars is not used by this judge: it always sees the whole response.
+#
+#   environment/reward_so_openq                     the reward (0..1)
+#   environment/judge_reason_{precheck,no_answer,wrong,ok,failed_call}   why; failed_call should be 0
+#   environment/judge_correct, judge_format_ok, judge_n, judge_calls, judge_retries, judge_seconds
+#
+# Rollout log (judge.save_rollouts): previous_runs/rollouts/so_openq_points/step_NNNNNN.jsonl.gz, one record per
+# rollout (judge side) and one per rollout from the trainer (tokens, length term, final reward), same id.
+#   python tools/so_openq_show.py previous_runs/rollouts/so_openq_points --step 1          one rollout, all its calls
+#   python tools/so_openq_verify.py previous_runs/rollouts/so_openq_points                 check a finished run
+#
+# Data (login node, in the container; the jsonl files are copied into data/so_openq_step2v4/ by hand):
+#   python -m skyrl_extensions.judge.dataset so_openq --out data/so_openq_points \
+#       --input so_openq=data/so_openq_step2v4/so_openq.step2v4.kept.jsonl
+# Judge model, in judge.model.hf_home (compute nodes are offline): Sparset/Thinklite-27B
+# Reward tests (login node):  ./check.sh selftest -k so_openq
+#
+#   ./submit.sh [--dry-run] configs/single_step/so_openq_points.yaml [key.path=value ...]
+#
+# Self-contained. Meaning of every key and SkyRL's defaults: configs/REFERENCE.yaml.
+# SkyRL keys not listed keep the default; [SkyRL default: X] marks a value changed from it.
+
+slurm:
+  account: project_465003062
+  partition: standard-g
+  time: "40:00:00"
+  job_name: skyrl-${derived.config_name}
+  cpus_per_task: 56
+  extra:
+    - "--exclude=nid[005018-005021]"        # notes/BUGS.md: hang in the first forward pass
+    - "--export=ALL,HANG_TIMEOUT_MIN=60"    # launch/job.sbatch watchdog: a generation to the cap is ~39 min of silence
+
+paths:
+  root: ${derived.repo_dir}               # this clone, populated by setup.sh
+  sandbox: ${paths.root}/multitorch_sandbox.sif
+  binds: [/var/spool/slurmd, /scratch/project_465003062, /scratch/project_465002038]
+  hf_home: ${paths.root}/hf
+  data: ${paths.root}/data
+  logs: ${paths.root}/logs
+  ckpts: ${paths.root}/ckpts
+  exports: ${paths.root}/exports
+  runs: ${paths.root}/previous_runs
+
+model:
+  path: ${paths.root}/tildeopen
+  max_model_len_cap: 65536
+
+layout:
+  gpus_per_node: 8
+  policy_nodes: 4                         # 32 GCDs, DP = 32 / sp = 8
+  inference_nodes: 2                      # 4 engines
+  ref_nodes: 0                            # 0: ref on the policy GPUs; > 0: own nodes (placement follows)
+  tp: 4
+  sp: 4
+  ray_port: 6379
+
+entrypoint:
+  module: skyrl_extensions.judge.entrypoint   # main_base + the "judge" env (skyrl_extensions/judge/)
+  cwd: null
+
+judge:
+  name: so_openq                          # skyrl_extensions/judge/judges.py SoOpenQ: the so_openq_reward package
+  nodes: 2                                # judge nodes, added to the allocation, outside Ray: 4 servers each
+  base_url: null                          # or the URL(s) of servers that already run, with nodes: 0
+  model:
+    path: Sparset/Thinklite-27B           # hub id in model.hf_home, or a dir. Served as Thinklite-27B (the request's model)
+    hf_home: /scratch/project_465003062/environment/containers/fsdp-skyrl-harbor/hf   # SET: where Thinklite-27B was downloaded
+  tp: 2                                   # 8 / tp = 4 servers per judge node; 27B in bf16 is ~54 GB
+  port: 8100
+  # SET the reasoning parser Thinklite-27B was served with in the analysis (vLLM v0.24.0): the thinking must be
+  # apart from the JSON verdict. Left as SET_ME, vLLM refuses to start ("judge server died during startup").
+  vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser SET_ME"
+  temperature: 0.6                        # the analysis' Thinklite settings (so_openq_reward JudgeSettings)
+  extra_body: {top_p: 0.95, top_k: 20, reasoning_effort: medium}   # sent as given; nothing else is added
+  max_tokens: 16384                       # per call: the thinking plus the JSON
+  max_chars: 100000                       # not used by so_openq (whole response, cut into 16,000-character chunks)
+  timeout_s: 3600                         # per request
+  startup_timeout_s: 1800
+  save_rollouts: true                     # every rollout and judge call: <paths.runs>/rollouts/<project_name>/ (rollout_log.py)
+  reward:                                 # so_openq reward settings (judges.py SoOpenQ); omitted = package default
+    bins: [0, 1, 3, 6]                    # lowest n of each bin: 0 | 1-2 | 3-5 | 6+   (package default)
+    reasoning_penalty: [0, 0.3, 0.45, 0.6]   # per bin, from 1       (package: 0, 0.2, 0.35, 0.5)
+    format_penalty: 0.1                   # only the fallback format held the answer   (package default)
+    correctness_rule: all                 # correct in all 3 correctness runs          (package default)
+    failed_call_reward: 0.0               # a judge call still invalid after 3 tries   (package default)
+    length_penalty:                       # L = generated tokens (off in the package)
+      applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
+      max: 0.2
+      start: 4096                         # L <= 4,096: no penalty
+      end: ${skyrl.generator.sampling_params.max_generate_length}   # 61,440: the full 0.2
+
+env: {}
+
+skyrl:
+  data:
+    train_data: ["${paths.data}/so_openq_points/train.parquet"]
+    # no val_data: with eval_interval -1 SkyRL does not load one
+
+  environment:
+    env_class: judge                      # [SkyRL default: gsm8k] for rows without env_class; ours all have one
+    skyrl_gym:
+      max_env_workers: 128                # [SkyRL default: 32] rollouts judged at once; 1 call each in flight (chunks: 1 per chunk)
+
+  trainer:
+    strategy: fsdp
+    logprobs_chunk_size: 512              # [SkyRL default: 1024]
+    placement:
+      colocate_all: false                 # [SkyRL default: true] vLLM on its own nodes
+      colocate_policy_ref: ${derived.ref_colocated}   # = true here (layout.ref_nodes == 0): ref shares the policy GPUs
+      policy_num_nodes: ${layout.policy_nodes}
+      policy_num_gpus_per_node: ${layout.gpus_per_node}
+      ref_num_nodes: ${derived.ref_placement_nodes}
+      ref_num_gpus_per_node: ${layout.gpus_per_node}
+      critic_num_nodes: ${layout.policy_nodes}
+      critic_num_gpus_per_node: ${layout.gpus_per_node}
+    policy:
+      model:
+        path: ${derived.model}
+      sequence_parallel_size: ${layout.sp}
+      fsdp_config:
+        fsdp_size: ${derived.policy_gpus}
+      optimizer_config:
+        lr: 3.0e-6                        # [SkyRL default: 1.0e-6] the update has to survive the bf16 cast
+        num_warmup_steps: 3               # [SkyRL default: 0] linear from 0, then constant
+    ref:
+      sequence_parallel_size: ${layout.sp}
+    algorithm:
+      advantage_estimator: grpo
+      grpo_norm_by_std: true              # SkyRL default, written out: same as the 3e-6 run (so_openq_online_lr3e-6
+                                          # does not set it: true). advantage = (r - group mean) / (group std + 1e-6)
+      loss_reduction: token_mean
+      use_kl_loss: true                   # loss + kl_loss_coef x KL(policy || ref); creates the ref worker
+      kl_loss_coef: 0.001                 # SkyRL default
+      kl_estimator_type: k3               # SkyRL default
+      use_kl_in_reward: false             # SkyRL default; as in so_openq_online_lr3e-6: KL only in the loss
+      max_seq_len: ${derived.max_model_len}
+
+    epochs: 1
+    max_prompt_length: 4096               # [SkyRL default: 512] longer prompts are DROPPED at load time; the
+                                          # longest prompt here is 1,057 characters
+    max_training_steps: 88                # [SkyRL default: null] floor(5,686 / 64): the whole epoch
+    train_batch_size: 64                  # [SkyRL default: 1024] distinct prompts per step (x 8 samples); x 8 must divide by DP
+    policy_mini_batch_size: 64            # [SkyRL default: 256] one update per batch
+    micro_train_batch_size_per_gpu: 1
+    micro_forward_batch_size_per_gpu: 1
+    max_tokens_per_microbatch: 65536      # [SkyRL default: -1] token-budget micro batches
+    eval_batch_size: 4                    # [SkyRL default: 1024]
+    eval_before_train: false              # [SkyRL default: true]
+    eval_interval: -1                     # [SkyRL default: 5]
+    ckpt_interval: 10                     # [SkyRL default: 10] full FSDP checkpoint every 10 steps (~2.5 h): a resume
+                                          # loses at most 10 steps. Hundreds of GB each, one kept: disk does not grow
+    max_ckpts_to_keep: 1                  # [SkyRL default: -1]
+    hf_save_interval: 10                  # [SkyRL default: -1] HF export at 10, 20, ..., 80 and the end (88): 9 exports,
+                                          # fp32, 120 GB each, all kept: ~1.1 TB (was 4 = ~0.5 TB). bf16 copies for
+                                          # evaluation: tools/to_bf16.sh, then ./check.sh export (an early one may
+                                          # not survive the cast: settings.export_dtype)
+    resume_mode: null                     # [SkyRL default: latest]
+    ckpt_path: ${paths.ckpts}/${skyrl.trainer.project_name}_${derived.served_name}_ckpt
+    export_path: ${paths.exports}/${skyrl.trainer.project_name}
+    log_path: ${paths.logs}
+    logger: console                       # [SkyRL default: wandb]
+    project_name: so_openq_points
+    run_name: ${skyrl.trainer.project_name}_lumi_${derived.num_nodes}n_${derived.served_name}_sp${layout.sp}_dp${derived.dp}
+
+  generator:
+    inference_engine:
+      num_engines: ${derived.num_engines}
+      tensor_parallel_size: ${layout.tp}
+      distributed_executor_backend: mp    # [SkyRL default: ray] ray may cause errors here
+      served_model_name: ${derived.served_name}
+      gpu_memory_utilization: 0.8
+      engine_init_kwargs:
+        max_model_len: ${derived.max_model_len}
+    batched: false                        # required: batched=true would judge one completion at a time
+    n_samples_per_prompt: 8               # [SkyRL default: 5] as in the offline rollouts
+    sampling_params:
+      max_generate_length: 61440          # [SkyRL default: 1024] 65,536 - 4,096 for the prompt
+      temperature: 1.0
