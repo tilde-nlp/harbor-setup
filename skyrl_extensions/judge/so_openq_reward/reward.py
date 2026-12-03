@@ -70,6 +70,13 @@ def final_reward(c, s):
     return round(max(0.0, value - s.format_penalty * (not c["format_ok"])), 6), "ok"
 
 
+def extract_answer(fmt, response, s):
+    """The extractor (extract.py) on clean(response), with the switches of settings s."""
+    return extract(fmt, clean(response), dparen_final=s.dparen_final_close, placeholders=s.placeholder_no_answer,
+                   near_miss=s.near_miss_fallbacks, answer_is_any_case=s.answer_is_sq_any_case,
+                   bold_at_end=s.bold_at_end)
+
+
 async def ascore(row, response, judge, settings=None):
     s = settings or RewardSettings()
     c = {"uuid": row.get("uuid"), "precheck": precheck(response, s.precheck_unit_chars, s.precheck_min_repeat_chars),
@@ -91,9 +98,7 @@ async def ascore(row, response, judge, settings=None):
 
     if c["precheck"]["fired"]:
         return done()
-    e = extract(row.get("answer_format"), clean(response), dparen_final=s.dparen_final_close,
-                placeholders=s.placeholder_no_answer, near_miss=s.near_miss_fallbacks,
-                answer_is_any_case=s.answer_is_sq_any_case)
+    e = extract_answer(row.get("answer_format"), response, s)
     c.update(answer=e["answer"], format_ok=e["format_ok"], matched_format=e["matched_format"], answer_rule=e["rule"])
     if e["answer"] is None:
         return done()

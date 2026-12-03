@@ -50,8 +50,11 @@ class RewardSettings:
     # an answer that is a placeholder (X, answer, your answer here, final answer) is no answer: R = 0, no judge call
     placeholder_no_answer: bool = False
     # bold label "**Answer:** text", "(answer)" as the last paragraph for ((X)) and "[answer]" as the last paragraph for
-    # "Answer is [X]": fallback format, format penalty
+    # "Answer is [X]": fallback format, format penalty, only when neither the requested format nor \boxed{} /
+    # <final_answer> gives an answer. Also bold with an odd number of "**": paired from the end (requested format)
     near_miss_fallbacks: bool = False
+    # bold: the last bold span is the answer only if nothing but whitespace, markup or punctuation follows it
+    bold_at_end: bool = False
     # "Answer is [X]" also as "answer is [X]" in any case: the requested format
     answer_is_sq_any_case: bool = False
     # a wrong answer gets partial_credit * (points "stated" in the first correctness run / points); 0 = off. Below

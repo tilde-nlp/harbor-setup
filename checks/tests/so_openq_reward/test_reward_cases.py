@@ -137,11 +137,37 @@ class ExtractorSettings(unittest.TestCase):
         e = extract("answer_is_sq", "[X]", near_miss=True, placeholders=True)                            # 1:116:6
         self.assertEqual((e["answer"], e["rule"]), (None, "placeholder"))
         self.assertIsNone(extract("answer_is_sq", "\\[x = 1\\]", near_miss=True)["answer"])     # display math
-        e = extract("dparen", "(4)\n\n\\boxed{5}", near_miss=True)                # the fallback that ends later
+        for s in ("(4)\n\n\\boxed{5}", "\\boxed{5}\n\n(4)"):      # near misses only when no fallback matches (4:3286:3)
+            e = extract("dparen", s, near_miss=True)
+            self.assertEqual((e["answer"], e["rule"]), ("5", "fallback"))
+        e = extract("bold", "\\boxed{5}\n\n**Answer:** 4", near_miss=True)
         self.assertEqual((e["answer"], e["rule"]), ("5", "fallback"))
+        e = extract("dparen", "Text.\n\n**(Gauge symmetry (local).)**", near_miss=True)          # markup around it
+        self.assertEqual((e["answer"], e["rule"]), ("Gauge symmetry (local).", "paren_paragraph"))
+        e = extract("dparen", "Text.\n\n(**Final Answer**)  \n**(Gauge symmetry.)**", near_miss=True)   # 2:4630:7
+        self.assertEqual((e["answer"], e["rule"]), ("Gauge symmetry.", "paren_paragraph"))         # its last line
+        e = extract("answer_is_sq", "Text.\n\n`[Alpha particles]`", near_miss=True)
+        self.assertEqual((e["answer"], e["rule"]), ("Alpha particles", "bracket_paragraph"))
+        s = "A **logarithmic* divergence.\n\n### Final Answer:\n\n**Logarithmic**"                  # 3:1213:6
+        self.assertIsNone(extract("bold", s)["answer"])                                # odd number of **
+        e = extract("bold", s, near_miss=True)
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]), ("Logarithmic", True, "bold_from_end"))
+        self.assertEqual(extract("bold", "**a** **b**", near_miss=True)["rule"], "requested")
         j = Scripted([STATED] * 3, [{"issues": []}])
         out = run({**ROW, "answer_format": "dparen"}, "Done.\n\n(4)", j, RewardSettings(near_miss_fallbacks=True))
         self.assertEqual((out["answer"], out["reward"], out["answer_rule"]), ("4", 0.9, "paren_paragraph"))
+
+    def test_bold_at_end(self):
+        for s, want in (("momentum **and** energy conservation.", "and"),                     # 1:2306:7
+                        ("**S**: Structure functions quantify velocity statistics", "S"),       # 1:3515:0
+                        ("The answer:\n\n**4**", "4"), ("**4**.", "4"), ("(**4**)", "4"), ("**4**  \n*", "4")):
+            with self.subTest(s):
+                self.assertEqual(extract("bold", s)["answer"], want)
+                self.assertEqual(extract("bold", s, bold_at_end=True)["answer"], None if s.startswith(("mom", "**S")) else want)
+        e = extract("bold", "**4** is it. \\boxed{5}", bold_at_end=True)                 # then the fallbacks apply
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]), ("5", False, "fallback"))
+        e = extract("bold", "Text.\n\n**Answer:** Gamma rays\n\nThanks.", bold_at_end=True, near_miss=True)
+        self.assertEqual((e["answer"], e["rule"]), ("Gamma rays", "bold_label"))      # a label is not at the end
 
 
 class PartialCredit(unittest.TestCase):

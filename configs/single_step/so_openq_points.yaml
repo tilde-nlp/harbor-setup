@@ -119,6 +119,7 @@ judge:
     near_miss_fallbacks: true             # "**Answer:** text", "(text)" / "[text]" as the last paragraph: fallback format  (package: false)
     dparen_final_close: true              # ((X)) with unbalanced parentheses inside, at the end of the response   (package: false)
     answer_is_sq_any_case: true           # "answer is [X]" in any case for Answer is [X]                 (package: false)
+    bold_at_end: false                    # true: the last bold span counts only if nothing but markup / punctuation follows (package: false)
     partial_credit: 0                     # wrong answer: this x stated / points of correctness run 1; 0 = off, < 0.1   (package: 0)
     chunks_after_first_correct: true      # chunk calls start once correctness run 1 says correct; cancelled if run 2/3 says not (package: false)
     no_retry_on_length: true              # a judge reply cut at max_tokens is not retried: the call fails   (package: false)

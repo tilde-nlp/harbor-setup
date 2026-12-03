@@ -63,8 +63,9 @@ class Settings(unittest.TestCase):
         self.assertEqual((s.dparen_final_close, s.placeholder_no_answer, s.near_miss_fallbacks), (True, False, True))
         self.assertEqual(SETTINGS.dparen_final_close or SETTINGS.placeholder_no_answer or SETTINGS.near_miss_fallbacks,
                          False)
-        s, _ = SoOpenQ.parse_reward({"answer_is_sq_any_case": True, "partial_credit": 0.05})
-        self.assertEqual((s.answer_is_sq_any_case, s.partial_credit), (True, 0.05))
+        s, _ = SoOpenQ.parse_reward({"answer_is_sq_any_case": True, "partial_credit": 0.05, "bold_at_end": True})
+        self.assertEqual((s.answer_is_sq_any_case, s.partial_credit, s.bold_at_end), (True, 0.05, True))
+        self.assertFalse(SETTINGS.bold_at_end)
         s, _ = SoOpenQ.parse_reward({"chunks_after_first_correct": True, "no_retry_on_length": True,
                                      "reasoning_failed_highest_bin": True})
         self.assertEqual((s.chunks_after_first_correct, s.no_retry_on_length, s.reasoning_failed_highest_bin),

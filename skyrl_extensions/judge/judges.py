@@ -351,7 +351,7 @@ class SoOpenQ(Judge):
         failed_call_reward  a number: the reward when a judge call still fails after its tries   (package: 0.0)
         length_penalty      {max, start, end, applies_to: all | correct}: see LengthPenalty; end > start; applies_to
                             has no default (it decides whether rewards can be negative)          (off)
-        dparen_final_close, placeholder_no_answer, near_miss_fallbacks, answer_is_sq_any_case
+        dparen_final_close, placeholder_no_answer, near_miss_fallbacks, answer_is_sq_any_case, bold_at_end
                             true / false: the extractor changes (so_openq_reward/extract.py)  (package: all false)
         chunks_after_first_correct, no_retry_on_length, reasoning_failed_highest_bin
                             true / false: judge call handling (so_openq_reward/settings.py)  (package: all false)
@@ -374,6 +374,7 @@ class SoOpenQ(Judge):
     """
     pipeline = True
     EXTRACT_KEYS = ("dparen_final_close", "placeholder_no_answer", "near_miss_fallbacks", "answer_is_sq_any_case",
+                    "bold_at_end",
                     "chunks_after_first_correct", "no_retry_on_length", "reasoning_failed_highest_bin")   # true / false
     REWARD_KEYS = {"bins", "reasoning_penalty", "format_penalty", "correctness_rule", "failed_call_reward", "length_penalty",
                    "partial_credit", *EXTRACT_KEYS}

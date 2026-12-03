@@ -8,22 +8,28 @@ Every format, the fallback included: take the LAST opening marker; if it does no
 for that format (never an earlier match). ((X)) also accepts whitespace between the two parentheses: "( (X) )".
 Run it on clean(response) (precheck.clean).
 
-Four changes, each off by default (RewardSettings; harbor-setup additions, not in the export):
+Five changes, each off by default (RewardSettings; harbor-setup additions, not in the export):
   dparen_final        ((X)) that the rule above misses (X has unbalanced parentheses, or text between the two closing
                       parentheses): the last "((" to the final "))" after it, only if nothing but whitespace and closing
                       markup (* _ ~ ` and punctuation) follows that "))". Requested format, format_ok = True.
   answer_is_any_case  answer_is_sq: "answer is [" in any case ("The correct answer is [X]"). Requested format.
   placeholders        the answer, after a leading "Answer:" / "Final answer:", is X, answer, your answer here or final
                       answer (case ignored): no answer (reward 0, no judge call). Applied to whatever was extracted.
-  near_miss           two more fallbacks (format_ok = False), competing with \boxed{} / <final_answer> on which ends later:
+  bold_at_end         requested bold: the last bold span is the answer only if nothing but whitespace, markup or
+                      punctuation follows it; otherwise the bold rule gives no answer and the fallbacks apply
+  near_miss           bold with an odd number of "**": the markers are paired from the end of the response (the last
+                      two are the last span) instead of no match. Requested format, format_ok = True, rule
+                      bold_from_end. And three more fallbacks (format_ok = False), tried only when neither the requested
+                      format nor \boxed{} / <final_answer> gives an answer:
                       bold_label       requested bold and the last bold span is a label ending in ":" (that span is then
                                        not the answer): the text after it to the end of its paragraph
-                      paren_paragraph  requested ((X)) not found and the last non-empty paragraph is one pair of single
-                                       parentheses: its content
-                      bracket_paragraph  requested "Answer is [X]" not found and the last non-empty paragraph is one
-                                       bare [...]: its content
-Every result carries "rule": requested, dparen_final, fallback, bold_label, paren_paragraph, bracket_paragraph,
-placeholder (answer dropped) or None (no answer).
+                      paren_paragraph  requested ((X)) not found and the last non-empty paragraph (or else its last
+                                       line), without surrounding markup (* _ `), is one pair of single parentheses:
+                                       its content
+                      bracket_paragraph  requested "Answer is [X]" not found and the last non-empty paragraph (or else
+                                       its last line), without surrounding markup, is one bare [...]: its content
+Every result carries "rule": requested, bold_from_end, dparen_final, fallback, bold_label, paren_paragraph,
+bracket_paragraph, placeholder (answer dropped) or None (no answer).
 """
 import re
 
@@ -116,10 +122,11 @@ def last_until(s, open_re, close_tok):
     return s[ms[-1].end():e], e + len(close_tok)
 
 
-def last_bold(s):
-    """** opens and closes alike: paired left to right; an odd count means the last ** is unclosed."""
+def last_bold(s, from_end=False):
+    """** opens and closes alike: paired left to right; an odd count means the last ** is unclosed (no match).
+    from_end (near_miss): paired from the end instead, so an odd count leaves the first ** unpaired."""
     pos = [m.start() for m in re.finditer(r"\*\*", s)]
-    if not pos or len(pos) % 2:
+    if len(pos) < 2 or (len(pos) % 2 and not from_end):
         return None
     a, b = pos[-2], pos[-1]
     return s[a + 2:b], b + 2
@@ -199,14 +206,17 @@ def last_dparen_final(s):
 
 # what may follow the final "))" of dparen_final: whitespace and closing markup (bold, italics, code, punctuation)
 TRAILING_MARKUP = r"[\s*_~`.,;:!?'\"’”…]*"
+# what may follow the last bold span with bold_at_end: the same, and closing brackets
+BOLD_TRAILING = r"[\s*_~`.,;:!?'\"’”…)\]}]*"
 
 
 PARAGRAPH_BREAK = r"\n[ \t]*\n"
 
 
 def bold_label(s):
-    """near_miss, bold: the last bold span ends in ":" -> the text after it to the end of its paragraph."""
-    m = last_bold(s)
+    """near_miss, bold: the last bold span (paired from the end) ends in ":" -> the text after it to the end of its
+    paragraph."""
+    m = last_bold(s, from_end=True)
     if m is None or not m[0].strip().endswith(":"):
         return None
     brk = re.search(PARAGRAPH_BREAK, s[m[1]:])
@@ -215,16 +225,23 @@ def bold_label(s):
 
 
 def enclosed_paragraph(s, open_ch, close_ch):
-    """The last non-empty paragraph is entirely one open_ch ... close_ch pair -> (its content, end)."""
+    """The last non-empty paragraph, or else its last line, without surrounding markup (whitespace, * _ `), is
+    entirely one open_ch ... close_ch pair -> (its content, end)."""
     starts = [0] + [m.end() for m in re.finditer(PARAGRAPH_BREAK, s)]
     ends = [m.start() for m in re.finditer(PARAGRAPH_BREAK, s)] + [len(s)]
     for a, b in reversed(list(zip(starts, ends))):
-        p = s[a:b].strip()
-        if p:
-            if p[0] != open_ch or match_close(p, 0, open_ch, close_ch) != len(p) - 1:
-                return None
-            return p[1:-1], s.rindex(close_ch, a, b) + 1
+        if not s[a:b].strip(MARKUP):
+            continue
+        line = s.rfind("\n", a, a + len(s[a:b].rstrip())) + 1
+        for a2 in dict.fromkeys((a, max(a, line))):        # the paragraph, then its last line ("  \n" breaks)
+            p = s[a2:b].strip(MARKUP)
+            if p and p[0] == open_ch and match_close(p, 0, open_ch, close_ch) == len(p) - 1:
+                return p[1:-1], s.rindex(close_ch, a2, b) + 1
+        return None
     return None
+
+
+MARKUP = " \t\n\r*_`"                                    # stripped around the last paragraph
 
 
 def paren_paragraph(s):
@@ -252,22 +269,30 @@ def _span(m):
     return (m[0].strip(), m[1]) if m is not None and m[0].strip() else (None, None)
 
 
-def extract(fmt, s, dparen_final=False, placeholders=False, near_miss=False, answer_is_any_case=False):
+def extract(fmt, s, dparen_final=False, placeholders=False, near_miss=False, answer_is_any_case=False,
+            bold_at_end=False):
     """-> dict(answer, format_ok, matched_format, end, rule). A requested format outside FORMATS (e.g. "none") is not
     searched: only the fallback can match, with format_ok = False (export addition; every kept row has a known
-    format). The three keyword switches: see the module docstring."""
-    e = _extract(fmt, s, dparen_final, near_miss, answer_is_any_case)
+    format). The keyword switches: see the module docstring."""
+    e = _extract(fmt, s, dparen_final, near_miss, answer_is_any_case, bold_at_end)
     if placeholders and e["answer"] is not None and is_placeholder(e["answer"]):
         return {**e, "answer": None, "format_ok": False, "rule": "placeholder"}
     return e
 
 
-def _extract(fmt, s, dparen_final, near_miss, answer_is_any_case):
+def _extract(fmt, s, dparen_final, near_miss, answer_is_any_case, bold_at_end):
+    rule = "requested"
     if fmt in FORMATS:
         if answer_is_any_case and fmt == "answer_is_sq":
             ans, end = _span(last_bracket(s, *BRACKET_PREFIX[fmt], flags=re.I))
+        elif near_miss and fmt == "bold":
+            ans, end = _span(last_bold(s, from_end=True))
+            if ans is not None and last_bold(s) is None:
+                rule = "bold_from_end"                             # an odd number of "**"
         else:
             ans, end = find(fmt, s)
+        if ans is not None and bold_at_end and fmt == "bold" and not re.fullmatch(BOLD_TRAILING, s[end:]):
+            ans = None                                             # text after the last bold span: not the answer
         if ans is not None and near_miss and fmt == "bold" and ans.endswith(":"):
             ans = None                                             # a label: bold_label below takes what follows
         if ans is None and dparen_final and fmt == "dparen":
@@ -275,11 +300,10 @@ def _extract(fmt, s, dparen_final, near_miss, answer_is_any_case):
             if ans is not None:
                 return {"answer": ans, "format_ok": True, "matched_format": fmt, "end": end, "rule": "dparen_final"}
         if ans is not None:
-            return {"answer": ans, "format_ok": True, "matched_format": fmt, "end": end, "rule": "requested"}
-    hits = [(f, *find(f, s), "fallback") for f in FALLBACK if f != fmt]
-    if near_miss:
-        hits += [(name, *_span(fn(s)), name) for name, fn in NEAR_MISS.get(fmt, [])]
-    hits = [h for h in hits if h[1] is not None]
+            return {"answer": ans, "format_ok": True, "matched_format": fmt, "end": end, "rule": rule}
+    hits = [h for h in ((f, *find(f, s), "fallback") for f in FALLBACK if f != fmt) if h[1] is not None]
+    if not hits and near_miss:                                     # near misses only when no fallback matches
+        hits = [h for h in ((name, *_span(fn(s)), name) for name, fn in NEAR_MISS.get(fmt, [])) if h[1] is not None]
     if hits:
         f, ans, end, rule = max(hits, key=lambda h: h[2])
         return {"answer": ans, "format_ok": False, "matched_format": f, "end": end, "rule": rule}
