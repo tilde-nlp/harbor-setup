@@ -82,7 +82,7 @@ def verify(d, steps=None):
                                 "judged one ({} chars)".format(rid, t["response_chars"], r["response_chars"]))
             else:
                 s["same_response"] += 1
-            ok = r["reason"] == "ok"
+            ok = r["reason"] in ("ok", "reasoning_failed")   # a correct answer (the length term's "ok")
             s["at_cap"] += bool(t["at_cap"])
             s["correct"] += ok
             ramp, penalty = expected_penalty(r["reward_env"], ok, t["tokens"], lp)

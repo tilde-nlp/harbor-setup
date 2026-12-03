@@ -51,7 +51,9 @@ class ReplayJudge:
             raise AssertionError("no stored reply for these messages: the prompt differs from the original run")
         if sha(response_format) != self.rf[key]:
             raise AssertionError("response_format differs from the original run")
-        return self.queue[key].popleft()
+        reply = self.queue[key].popleft()
+        await asyncio.sleep(0)            # let concurrent calls interleave (chunks_after_first_correct)
+        return reply
 
     def left(self):
         return sum(len(q) for q in self.queue.values())
@@ -118,6 +120,30 @@ class Parity(unittest.TestCase):
         self.assertEqual(checked, 123)
         self.assertEqual(mismatches, [], "(step, chunk run, got, want): precheck, answer, format_ok, "
                                          "correct runs, n, reward")
+
+    def test_call_handling_on(self):
+        """chunks_after_first_correct, no_retry_on_length and reasoning_failed_highest_bin on: the same 123 rewards and
+        correctness runs as the default order; chunk calls start after run 1 and are cancelled when run 2 or 3 says
+        not correct."""
+        on = RewardSettings(chunks_after_first_correct=True, no_retry_on_length=True, reasoning_failed_highest_bin=True)
+        calls = {"default": 0, "on": 0, "cancelled": 0}
+        for e in self.expected:
+            row, resp = self.rows[e["uuid"]], self.responses[e["uuid"]]
+            for k in (1, 2, 3):
+                default = asyncio.run(ascore(row, resp, self.judge(e["uuid"], k)))
+                out = asyncio.run(ascore(row, resp, self.judge(e["uuid"], k), on))
+                for f in ("reward", "reason", "correct_runs", "n", "failed_calls"):
+                    self.assertEqual(out[f], default[f], f"step {e['step']} run {k}: {f}")
+                self.assertEqual(out["reward"], e["reward_by_chunk_run"][k - 1])
+                extra = out["judge_calls"] - default["judge_calls"]
+                started = e["n_chunks"] if (not e["precheck_fired"] and e["answer"] is not None
+                                            and e["correct_runs"][0] and not e["correct"]) else 0
+                self.assertEqual(extra, started, f"step {e['step']}: chunk calls started for a wrong answer")
+                calls["default"] += default["judge_calls"]
+                calls["on"] += out["judge_calls"]
+                calls["cancelled"] += out["cancelled_calls"]
+        print("\nparity, 123 replays: judge calls default {default}, chunks_after_first_correct {on} "
+              "(cancelled {cancelled})".format(**calls))
 
 
 if __name__ == "__main__":

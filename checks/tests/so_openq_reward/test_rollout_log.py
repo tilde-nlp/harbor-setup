@@ -174,8 +174,8 @@ def one_step(step=1, swap=None):
 
 ROLLOUT_FIELDS = {"record", "id", "run_id", "job_id", "step", "phase", "uuid", "data_source", "index", "sample", "time",
                   "prompt", "response", "response_chars", "response_sha256", "precheck", "answer", "answer_format", "correct", "correct_runs",
-                  "correctness", "chunks", "chunks_basis", "n", "n_measure", "bin", "penalties", "reward_env", "reason",
-                  "failed_calls", "judge_calls", "judge_seconds"}
+                  "correctness", "chunks", "chunks_basis", "n", "n_measure", "bin", "penalties", "partial", "reward_env", "reason",
+                  "failed_calls", "judge_calls", "cancelled_calls", "judge_wall_seconds", "judge_seconds"}
 CALL_FIELDS = {"reasoning", "reply", "error", "finish_reason", "server", "retries", "prompt_tokens", "completion_tokens",
                "reasoning_tokens", "seconds", "earlier_tries"}
 TRY_FIELDS = {"attempt", "error", "reply", "reasoning", "finish_reason", "prompt_tokens", "completion_tokens",
@@ -205,7 +205,8 @@ def test_every_field_is_saved(run):
     assert pre["precheck"]["fired"] and pre["correctness"] == [] and pre["judge_calls"] == 0
     assert none["answer"] is None and none["answer_format"]["kind"] == "none" and none["correctness"] == []
     # answer and format
-    assert ok["answer"] == "4" and ok["answer_format"] == {"requested": "boxed", "matched": "boxed", "kind": "requested"}
+    assert ok["answer"] == "4" and ok["answer_format"] == {"requested": "boxed", "matched": "boxed", "kind": "requested",
+                                                   "rule": "requested"}
     # correctness calls: one per run made; reasoning (the separate field), raw reply, points, retries, tokens, seconds
     assert [c["run"] for c in ok["correctness"]] == [1, 2, 3] and [c["correct"] for c in ok["correctness"]] == [True] * 3
     assert [c["run"] for c in wrong["correctness"]] == [1] and wrong["correctness"][0]["correct"] is False   # stopped

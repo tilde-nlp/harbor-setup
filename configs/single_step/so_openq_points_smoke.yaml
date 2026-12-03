@@ -37,7 +37,7 @@
 slurm:
   account: project_465003062
   partition: dev-g                        # smoke: dev-g (so_openq_points: standard-g)
-  time: "03:00:00"                        # dev-g maximum (so_openq_points: 40 h)
+  time: "02:00:00"                        # dev-g maximum (so_openq_points: 40 h)
   job_name: skyrl-${derived.config_name}
   cpus_per_task: 56
   extra:
@@ -97,6 +97,14 @@ judge:
     format_penalty: 0.1                   # only the fallback format held the answer   (package default)
     correctness_rule: all                 # correct in all 3 correctness runs          (package default)
     failed_call_reward: 0.0               # a judge call still invalid after 3 tries   (package default)
+    placeholder_no_answer: true           # answer X / "your answer here" / ...: no answer, no judge call   (package: false)
+    near_miss_fallbacks: true             # "**Answer:** text", "(text)" / "[text]" as the last paragraph: fallback format  (package: false)
+    dparen_final_close: true              # ((X)) with unbalanced parentheses inside, at the end of the response   (package: false)
+    answer_is_sq_any_case: true           # "answer is [X]" in any case for Answer is [X]                 (package: false)
+    partial_credit: 0                     # wrong answer: this x stated / points of correctness run 1; 0 = off, < 0.1   (package: 0)
+    chunks_after_first_correct: true      # chunk calls start once correctness run 1 says correct; cancelled if run 2/3 says not (package: false)
+    no_retry_on_length: true              # a judge reply cut at max_tokens is not retried: the call fails   (package: false)
+    reasoning_failed_highest_bin: true    # failed chunk call on a correct answer: the 6+ bin, not failed_call_reward (package: false)
     length_penalty:                       # L = generated tokens (off in the package)
       applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
       max: 0.2

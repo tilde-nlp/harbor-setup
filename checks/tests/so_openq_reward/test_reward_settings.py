@@ -6,6 +6,7 @@ test_reward_cases / test_parity.
     python -m unittest -v checks.tests.so_openq_reward.test_reward_settings      (from the repo root)
 """
 import asyncio
+import dataclasses
 import unittest
 
 from skyrl_extensions.judge.judges import LengthPenalty, SoOpenQ
@@ -56,6 +57,22 @@ class Settings(unittest.TestCase):
         self.assertEqual(s, RewardSettings())
         s, _ = SoOpenQ.parse_reward({"correctness_rule": "majority", "failed_call_reward": 0.25})
         self.assertEqual((s.bins, s.correctness_rule, s.failed_call_reward), (RewardSettings().bins, "majority", 0.25))
+
+    def test_extractor_switches(self):
+        s, _ = SoOpenQ.parse_reward({"dparen_final_close": True, "near_miss_fallbacks": True})
+        self.assertEqual((s.dparen_final_close, s.placeholder_no_answer, s.near_miss_fallbacks), (True, False, True))
+        self.assertEqual(SETTINGS.dparen_final_close or SETTINGS.placeholder_no_answer or SETTINGS.near_miss_fallbacks,
+                         False)
+        s, _ = SoOpenQ.parse_reward({"answer_is_sq_any_case": True, "partial_credit": 0.05})
+        self.assertEqual((s.answer_is_sq_any_case, s.partial_credit), (True, 0.05))
+        s, _ = SoOpenQ.parse_reward({"chunks_after_first_correct": True, "no_retry_on_length": True,
+                                     "reasoning_failed_highest_bin": True})
+        self.assertEqual((s.chunks_after_first_correct, s.no_retry_on_length, s.reasoning_failed_highest_bin),
+                         (True, True, True))
+        for bad in ({"placeholder_no_answer": "yes"}, {"no_retry_on_length": 1}, {"partial_credit": 0.1}, {"partial_credit": True},
+                    {"partial_credit": "0.05"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                SoOpenQ.parse_reward(bad)
 
     def test_bad_settings_fail(self):
         for bad in ({"bin": [0]}, {"bins": [0, 2], "reasoning_penalty": [0, 0.1, 0.2]}, {"bins": [1, 3, 6]},
@@ -137,6 +154,20 @@ class EndToEnd(unittest.TestCase):
         chunk = {"issues": [issue(SIX[0]), issue(SIX[1]), issue(SIX[2], "invented")]}   # n = 3
         reward, m, _ = rollout("boxed", RESPONSE, Scripted([STATED] * 3, [chunk]), MID)
         self.assertEqual((m["judge_n"], reward), (3.0, round(1 - 0.45 - 0.1, 6)))
+
+    def test_reasoning_failed(self):
+        """A failed chunk call on a correct answer: the 6+ bin (0.4), its own verdict and metric, the length term as
+        for a correct answer. A failed correctness call: failed_call_reward (0)."""
+        saved, SoOpenQ._config = SoOpenQ._config, (dataclasses.replace(SETTINGS, reasoning_failed_highest_bin=True), LENGTH)
+        try:
+            reward, m, lm = rollout("boxed", RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), MID)
+            self.assertEqual((reward, m["judge_reason_reasoning_failed"], m["judge_reason_failed_call"],
+                              m["judge_reason_ok"]), (0.3, 1.0, 0.0, 0.0))
+            self.assertEqual(lm["environment/so_openq_length_penalty"], 0.1)
+            reward, m, _ = rollout("boxed", RESPONSE, Scripted([STATED, "bad", "bad", "bad"]), 100)
+            self.assertEqual((reward, m["judge_reason_failed_call"]), (0.0, 1.0))
+        finally:
+            SoOpenQ._config = saved
 
     def test_wrong_answer_pays_the_length_term(self):
         for tokens, want in ((100, 0.0), (4096, 0.0), (10000, -0.020592), (MID, -0.1), (61440, -0.2)):

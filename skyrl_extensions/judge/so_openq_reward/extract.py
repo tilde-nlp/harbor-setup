@@ -7,6 +7,23 @@ r"""Answer extractor (answer_points scripts/extract_v2.py + the Step 1 helpers i
 Every format, the fallback included: take the LAST opening marker; if it does not close properly there is no match
 for that format (never an earlier match). ((X)) also accepts whitespace between the two parentheses: "( (X) )".
 Run it on clean(response) (precheck.clean).
+
+Four changes, each off by default (RewardSettings; harbor-setup additions, not in the export):
+  dparen_final        ((X)) that the rule above misses (X has unbalanced parentheses, or text between the two closing
+                      parentheses): the last "((" to the final "))" after it, only if nothing but whitespace and closing
+                      markup (* _ ~ ` and punctuation) follows that "))". Requested format, format_ok = True.
+  answer_is_any_case  answer_is_sq: "answer is [" in any case ("The correct answer is [X]"). Requested format.
+  placeholders        the answer, after a leading "Answer:" / "Final answer:", is X, answer, your answer here or final
+                      answer (case ignored): no answer (reward 0, no judge call). Applied to whatever was extracted.
+  near_miss           two more fallbacks (format_ok = False), competing with \boxed{} / <final_answer> on which ends later:
+                      bold_label       requested bold and the last bold span is a label ending in ":" (that span is then
+                                       not the answer): the text after it to the end of its paragraph
+                      paren_paragraph  requested ((X)) not found and the last non-empty paragraph is one pair of single
+                                       parentheses: its content
+                      bracket_paragraph  requested "Answer is [X]" not found and the last non-empty paragraph is one
+                                       bare [...]: its content
+Every result carries "rule": requested, dparen_final, fallback, bold_label, paren_paragraph, bracket_paragraph,
+placeholder (answer dropped) or None (no answer).
 """
 import re
 
@@ -45,9 +62,9 @@ BRACKET_PREFIX = {  # format -> (prefix, open char, close char); the prefix star
 }
 
 
-def last_bracket(s, prefix, open_ch, close_ch):
+def last_bracket(s, prefix, open_ch, close_ch, flags=0):
     open_at = 0 if prefix[0] == open_ch else len(prefix) - 1
-    ms = [m for m in re.finditer(re.escape(prefix), s) if not escaped(s, m.start() + open_at)]
+    ms = [m for m in re.finditer(re.escape(prefix), s, flags) if not escaped(s, m.start() + open_at)]
     if not ms:
         return None
     m = ms[-1]
@@ -162,17 +179,108 @@ def find(fmt, s):
     return m[0].strip(), m[1]
 
 
-def extract(fmt, s):
-    """-> dict(answer, format_ok, matched_format, end). A requested format outside FORMATS (e.g. "none") is not
+def last_dparen_final(s):
+    """dparen_final: the last "((" ("( (" too, as last_dparen_ws) to the final "))" (") )" too) after it. Single
+    parentheses in between are part of the answer, balanced or not."""
+    ms = [m for m in re.finditer(r"\((\s*)\(", s) if not escaped(s, m.start())]
+    if not ms:
+        return None
+    k0 = ms[-1].end() - 1                                          # inner "("
+    cs = [m for m in re.finditer(r"(?=\)(\s*)\))", s)                # overlapping: the final pair of a ")))" run
+          if m.start() > k0 and not escaped(s, m.start()) and not escaped(s, m.start() + 1 + len(m.group(1)))]
+    if not cs:
+        return None
+    k = cs[-1].start()                                             # inner ")"
+    end = k + 2 + len(cs[-1].group(1))
+    if not re.fullmatch(TRAILING_MARKUP, s[end:]):
+        return None                                                # more text after it: not the answer
+    return s[k0 + 1:k], end
+
+
+# what may follow the final "))" of dparen_final: whitespace and closing markup (bold, italics, code, punctuation)
+TRAILING_MARKUP = r"[\s*_~`.,;:!?'\"’”…]*"
+
+
+PARAGRAPH_BREAK = r"\n[ \t]*\n"
+
+
+def bold_label(s):
+    """near_miss, bold: the last bold span ends in ":" -> the text after it to the end of its paragraph."""
+    m = last_bold(s)
+    if m is None or not m[0].strip().endswith(":"):
+        return None
+    brk = re.search(PARAGRAPH_BREAK, s[m[1]:])
+    stop = m[1] + brk.start() if brk else len(s)
+    return s[m[1]:stop], stop
+
+
+def enclosed_paragraph(s, open_ch, close_ch):
+    """The last non-empty paragraph is entirely one open_ch ... close_ch pair -> (its content, end)."""
+    starts = [0] + [m.end() for m in re.finditer(PARAGRAPH_BREAK, s)]
+    ends = [m.start() for m in re.finditer(PARAGRAPH_BREAK, s)] + [len(s)]
+    for a, b in reversed(list(zip(starts, ends))):
+        p = s[a:b].strip()
+        if p:
+            if p[0] != open_ch or match_close(p, 0, open_ch, close_ch) != len(p) - 1:
+                return None
+            return p[1:-1], s.rindex(close_ch, a, b) + 1
+    return None
+
+
+def paren_paragraph(s):
+    """near_miss, dparen: the last non-empty paragraph is entirely one pair of single parentheses -> its content."""
+    return enclosed_paragraph(s, "(", ")")
+
+
+def bracket_paragraph(s):
+    """near_miss, answer_is_sq: the last non-empty paragraph is entirely one bare [...] -> its content."""
+    return enclosed_paragraph(s, "[", "]")
+
+
+NEAR_MISS = {"bold": [("bold_label", bold_label)], "dparen": [("paren_paragraph", paren_paragraph)],
+             "answer_is_sq": [("bracket_paragraph", bracket_paragraph)]}
+PLACEHOLDERS = {"x", "answer", "your answer here", "final answer"}
+
+
+def is_placeholder(answer):
+    rest = re.sub(r"^(final\s+answer|answer)\s*:", "", answer.strip(), count=1, flags=re.I)
+    return rest.strip().lower() in PLACEHOLDERS
+
+
+def _span(m):
+    """(text, end) -> (stripped text, end), or (None, None) when there is no match or it is empty."""
+    return (m[0].strip(), m[1]) if m is not None and m[0].strip() else (None, None)
+
+
+def extract(fmt, s, dparen_final=False, placeholders=False, near_miss=False, answer_is_any_case=False):
+    """-> dict(answer, format_ok, matched_format, end, rule). A requested format outside FORMATS (e.g. "none") is not
     searched: only the fallback can match, with format_ok = False (export addition; every kept row has a known
-    format)."""
+    format). The three keyword switches: see the module docstring."""
+    e = _extract(fmt, s, dparen_final, near_miss, answer_is_any_case)
+    if placeholders and e["answer"] is not None and is_placeholder(e["answer"]):
+        return {**e, "answer": None, "format_ok": False, "rule": "placeholder"}
+    return e
+
+
+def _extract(fmt, s, dparen_final, near_miss, answer_is_any_case):
     if fmt in FORMATS:
-        ans, end = find(fmt, s)
+        if answer_is_any_case and fmt == "answer_is_sq":
+            ans, end = _span(last_bracket(s, *BRACKET_PREFIX[fmt], flags=re.I))
+        else:
+            ans, end = find(fmt, s)
+        if ans is not None and near_miss and fmt == "bold" and ans.endswith(":"):
+            ans = None                                             # a label: bold_label below takes what follows
+        if ans is None and dparen_final and fmt == "dparen":
+            ans, end = _span(last_dparen_final(s))
+            if ans is not None:
+                return {"answer": ans, "format_ok": True, "matched_format": fmt, "end": end, "rule": "dparen_final"}
         if ans is not None:
-            return {"answer": ans, "format_ok": True, "matched_format": fmt, "end": end}
-    hits = [(f, *find(f, s)) for f in FALLBACK if f != fmt]
+            return {"answer": ans, "format_ok": True, "matched_format": fmt, "end": end, "rule": "requested"}
+    hits = [(f, *find(f, s), "fallback") for f in FALLBACK if f != fmt]
+    if near_miss:
+        hits += [(name, *_span(fn(s)), name) for name, fn in NEAR_MISS.get(fmt, [])]
     hits = [h for h in hits if h[1] is not None]
     if hits:
-        f, ans, end = max(hits, key=lambda h: h[2])
-        return {"answer": ans, "format_ok": False, "matched_format": f, "end": end}
-    return {"answer": None, "format_ok": False, "matched_format": None, "end": None}
+        f, ans, end, rule = max(hits, key=lambda h: h[2])
+        return {"answer": ans, "format_ok": False, "matched_format": f, "end": end, "rule": rule}
+    return {"answer": None, "format_ok": False, "matched_format": None, "end": None, "rule": None}

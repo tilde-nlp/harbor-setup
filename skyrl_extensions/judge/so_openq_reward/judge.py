@@ -43,12 +43,15 @@ class OpenAIJudge:
         return resp.choices[0].message.content or ""
 
 
-async def ask(judge, messages, output_model, check, record, attempts):
+async def ask(judge, messages, output_model, check, record, attempts, retry_length=True, log=None):
     """One judge call with up to `attempts` tries. A try fails if the request raises, the reply is not valid JSON for
-    the schema, or check(answers, record) returns an error. -> (answers or None if every try failed, log)."""
+    the schema, or check(answers, record) returns an error. -> (answers or None if every try failed, log).
+    retry_length=False: a failed try whose reply ended at max_tokens (meta finish_reason "length") is not retried: the
+    call fails there (another try would most likely run out too). log: a list to append the tries to (kept by a caller
+    that may cancel the call)."""
     from pydantic import ValidationError
     rf = response_format(output_model)
-    log = []
+    log = [] if log is None else log
     for attempt in range(1, attempts + 1):
         try:
             got = await judge.complete(messages, rf)
@@ -66,11 +69,14 @@ async def ask(judge, messages, output_model, check, record, attempts):
                    else "reply doesn't fit Output: " + "; ".join(
                        f"{'.'.join(map(str, err['loc'])) or 'reply'}: {err['msg']}" for err in e.errors()))
             log.append({"attempt": attempt, "error": why, "reply": text, **extra})
-            continue
-        err = check(answers, record)
-        log.append({"attempt": attempt, "error": err, "reply": text, **extra})
-        if err is None:
-            return answers, log
+        else:
+            err = check(answers, record)
+            log.append({"attempt": attempt, "error": err, "reply": text, **extra})
+            if err is None:
+                return answers, log
+        if not retry_length and (meta or {}).get("finish_reason") == "length":
+            log[-1]["error"] += " [finish_reason length: not retried]"
+            break
     return None, log
 
 

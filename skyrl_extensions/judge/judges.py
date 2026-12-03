@@ -351,7 +351,15 @@ class SoOpenQ(Judge):
         failed_call_reward  a number: the reward when a judge call still fails after its tries   (package: 0.0)
         length_penalty      {max, start, end, applies_to: all | correct}: see LengthPenalty; end > start; applies_to
                             has no default (it decides whether rewards can be negative)          (off)
-    R_env = 0 for precheck / no answer / wrong; failed_call_reward for a failed call; else
+        dparen_final_close, placeholder_no_answer, near_miss_fallbacks, answer_is_sq_any_case
+                            true / false: the extractor changes (so_openq_reward/extract.py)  (package: all false)
+        chunks_after_first_correct, no_retry_on_length, reasoning_failed_highest_bin
+                            true / false: judge call handling (so_openq_reward/settings.py)  (package: all false)
+        partial_credit      a wrong answer gets partial_credit * stated / points (first correctness run); 0 <= x < 0.1
+                                                                                                    (package: 0, off)
+    R_env = 0 for precheck / no answer; partial_credit * stated / points for wrong; failed_call_reward for a failed
+    call (with reasoning_failed_highest_bin: a failed chunk call on a correct answer gets the last bin's value minus the
+    format penalty, reason reasoning_failed); else
     R_env = max(0, 1 - reasoning_penalty[bin of n] - format_penalty * (fallback format)).
     applies_to all:      R = R_env - max * ramp for every rollout (wrong at the cap: -max)
     applies_to correct:  R = max(0, R_env - max * ramp) for correct answers, R_env for the others.
@@ -365,7 +373,10 @@ class SoOpenQ(Judge):
     message without its instruction paragraph (so_openq_reward/question.py), as in the analysis.
     """
     pipeline = True
-    REWARD_KEYS = {"bins", "reasoning_penalty", "format_penalty", "correctness_rule", "failed_call_reward", "length_penalty"}
+    EXTRACT_KEYS = ("dparen_final_close", "placeholder_no_answer", "near_miss_fallbacks", "answer_is_sq_any_case",
+                    "chunks_after_first_correct", "no_retry_on_length", "reasoning_failed_highest_bin")   # true / false
+    REWARD_KEYS = {"bins", "reasoning_penalty", "format_penalty", "correctness_rule", "failed_call_reward", "length_penalty",
+                   "partial_credit", *EXTRACT_KEYS}
     _config = None
 
     @classmethod
@@ -393,6 +404,15 @@ class SoOpenQ(Judge):
             if not isinstance(cfg["failed_call_reward"], (int, float)) or isinstance(cfg["failed_call_reward"], bool):
                 raise ValueError("judge.reward.failed_call_reward must be a number (the env cannot drop a sample)")
             kw["failed_call_reward"] = float(cfg["failed_call_reward"])
+        for k in cls.EXTRACT_KEYS:
+            if k in cfg:
+                if not isinstance(cfg[k], bool):
+                    raise ValueError("judge.reward.{} must be true or false, got {!r}".format(k, cfg[k]))
+                kw[k] = cfg[k]
+        if "partial_credit" in cfg:
+            if not isinstance(cfg["partial_credit"], (int, float)) or isinstance(cfg["partial_credit"], bool):
+                raise ValueError("judge.reward.partial_credit must be a number, got {!r}".format(cfg["partial_credit"]))
+            kw["partial_credit"] = float(cfg["partial_credit"])
         settings = RewardSettings(**kw)   # checks the bins and the rule
         lp = dict(cfg.get("length_penalty") or {})
         keys = {"max", "start", "end", "applies_to"}
@@ -441,7 +461,7 @@ class SoOpenQ(Judge):
             if "judge_reason_ok" not in (m or {}):
                 out.append(None)
                 continue
-            ok = m["judge_reason_ok"] == 1.0
+            ok = m["judge_reason_ok"] == 1.0 or m.get("judge_reason_reasoning_failed") == 1.0   # a correct answer
             ramp = length.ramp(n) if on else None
             if on and length.applies_to == "all":
                 final = round(reward - length.maximum * ramp, 6)
@@ -521,21 +541,29 @@ class SoOpenQ(Judge):
                            "status": info["status"], "n_major_raw": info.get("n_major_raw"),
                            "n_major_merged": info.get("n_major_merged"), "n_minor": info.get("n_minor"),
                            "issues": issues, **call(logs.get("chunk_{}".format(k), []))})
-        ok = out["reason"] == "ok"
-        value = next((v for lo, hi, v in settings.bins if out["n"] is not None and lo <= out["n"] and (hi is None or out["n"] <= hi)), None)
+            if info["status"] == "cancelled":   # still running when a later correctness run said not correct
+                chunks[-1].update(error="cancelled: the answer is not correct", seconds=info["seconds"])
+        ok = out["reason"] in ("ok", "reasoning_failed")      # a correct answer with a reward from the bins
+        value = (settings.bins[-1][2] if out["reason"] == "reasoning_failed" else
+                 next((v for lo, hi, v in settings.bins if out["n"] is not None and lo <= out["n"] and (hi is None or out["n"] <= hi)), None))
         return {
             "precheck": out["precheck"],
             "answer": out["answer"],
             "answer_format": {"requested": out["requested_format"], "matched": out["matched_format"],
-                              "kind": "none" if out["answer"] is None else ("requested" if out["format_ok"] else "fallback")},
+                              "kind": "none" if out["answer"] is None else ("requested" if out["format_ok"] else "fallback"),
+                              "rule": out.get("answer_rule")},
             "correct": out["correct"], "correct_runs": out["correct_runs"], "correctness": correctness,
             "chunks_basis": "response without special tokens, stripped (so_openq_reward chunks.chunk_ranges)",
             "chunks": chunks,
             "n": out["n"], "n_measure": out["n_measure"], "bin": out["bin"],
             "penalties": {"reasoning": round(1.0 - value, 6) if ok and value is not None else None,
                           "format": (settings.format_penalty if not out["format_ok"] else 0.0) if ok else None},
+            "partial": {"stated": out.get("points_stated"), "points": out.get("points_total"),
+                        "credit": out["reward"] if out["reason"] == "wrong" else None},
             "reward_env": out["reward"], "reason": out["reason"],
             "failed_calls": out["failed_calls"], "judge_calls": out["judge_calls"],
+            "cancelled_calls": out.get("cancelled_calls", 0),
+            "judge_wall_seconds": out.get("judge_wall_seconds"),   # first judge call -> last result
         }
 
     @staticmethod
@@ -552,8 +580,12 @@ class SoOpenQ(Judge):
         """-> (reward, metrics, the package's full output). judge: async complete(messages, response_format)."""
         from skyrl_extensions.judge.so_openq_reward import ascore
         out = await ascore(cls.row(r), r["completion"], judge, cls.config()[0])
-        m = {"judge_reason_" + k: float(out["reason"] == k) for k in ("precheck", "no_answer", "failed_call", "wrong", "ok")}
+        m = {"judge_reason_" + k: float(out["reason"] == k)
+             for k in ("precheck", "no_answer", "failed_call", "reasoning_failed", "wrong", "ok")}
         m["judge_calls"] = float(out["judge_calls"])
+        m["judge_cancelled"] = float(out.get("cancelled_calls", 0))
+        if out.get("judge_wall_seconds") is not None:
+            m["judge_wall_seconds"] = float(out["judge_wall_seconds"])
         m["judge_retries"] = float(sum(len(c["tries"]) - 1 for c in out["judge_log"]))
         if out["answer"] is not None:
             m["judge_format_ok"] = float(out["format_ok"])

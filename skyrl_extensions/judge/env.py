@@ -40,7 +40,8 @@ Logged per step, mean over the trajectories (environment/<name>):
     rule_reward, judge_rule_agree   only for judges with a rule (gsm8k): the rule-based reward of the same
                         completions, and how often judge and rule agree on reward > 0
     rollout log         judge.save_rollouts: every so_openq rollout and judge call on disk (rollout_log.py)
-    so_openq (pipeline) judge_reason_{precheck,no_answer,failed_call,wrong,ok} (shares, sum 1), judge_calls and
+    so_openq (pipeline) judge_reason_{precheck,no_answer,failed_call,reasoning_failed,wrong,ok} (shares, sum 1),
+                        judge_cancelled (chunk calls cancelled), judge_wall_seconds (first call -> last result), judge_calls and
                         judge_retries per completion, judge_format_ok (answers found), judge_correct (answers
                         judged), judge_n and judge_chunks (correct answers); judge_seconds is the whole pipeline.
                         judge_reason_failed_call should be 0: each case is a line of judge_unparsed.jsonl.

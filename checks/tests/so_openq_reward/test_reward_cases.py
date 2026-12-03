@@ -7,6 +7,7 @@ import json
 import unittest
 
 from skyrl_extensions.judge.so_openq_reward import RewardSettings, ascore, final_reward
+from skyrl_extensions.judge.so_openq_reward.extract import extract
 from skyrl_extensions.judge.so_openq_reward.severity import bin_of
 
 S = RewardSettings()
@@ -81,6 +82,183 @@ class RewardTable(unittest.TestCase):
         for bad in (((0, 0, 1.0), (2, None, 0.5)), ((0, 1, 1.0), (2, 3, 0.5)), ((1, None, 1.0),)):
             with self.assertRaises(ValueError):
                 RewardSettings(bins=bad)
+
+
+class ExtractorSettings(unittest.TestCase):
+    """The three extractor changes (extract.py docstring): each off by default, each on alone. Shapes from the
+    so_openq_points smoke rollouts (ids step:index:sample)."""
+
+    def test_dparen_final(self):
+        s = "So the count differs.\n\n**((Spin-3/2): 4 massless (±3/2). Combined \\(\\neq\\) 2 only.))**"   # 2:4423:6
+        self.assertIsNone(extract("dparen", s)["answer"])
+        e = extract("dparen", s, dparen_final=True)
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]),
+                         ("Spin-3/2): 4 massless (±3/2). Combined \\(\\neq\\) 2 only.", True, "dparen_final"))
+        # the strict rule still wins: an earlier ((X)) is not stretched to a later "))"
+        self.assertEqual(extract("dparen", "((4)) since f(g(x))", dparen_final=True)["answer"], "4")
+        # only if nothing but whitespace / closing markup follows the final "))" (2:4423:1: LaTeX mid-reasoning)
+        s = "Wait: $((1),(-\\frac12))$ are a conjugate pair.\n\nSo the count is 4."
+        self.assertIsNone(extract("dparen", s, dparen_final=True)["answer"])
+        self.assertEqual(extract("dparen", "So:\n\n_((a) b))_ .", dparen_final=True)["answer"], "a) b")
+
+    def test_answer_is_any_case(self):
+        s = "The correct answer is [Gauss's law (in operator form)]"                                    # 1:116:3
+        self.assertIsNone(extract("answer_is_sq", s)["answer"])
+        e = extract("answer_is_sq", s, answer_is_any_case=True)
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]), ("Gauss's law (in operator form)", True, "requested"))
+
+    def test_placeholders(self):
+        for s in ("**your answer here**", "text\n\n**X**", "**Answer: X**", "**answer**", "**Final answer: final answer**"):
+            with self.subTest(s=s):
+                self.assertIsNotNone(extract("bold", s)["answer"])
+                e = extract("bold", s, placeholders=True)
+                self.assertEqual((e["answer"], e["format_ok"], e["rule"]), (None, False, "placeholder"))
+        self.assertEqual(extract("bold", "**Answer: Xe**", placeholders=True)["answer"], "Answer: Xe")
+        out = run({**ROW, "answer_format": "bold"}, "**X**", NoJudge(), RewardSettings(placeholder_no_answer=True))
+        self.assertEqual((out["reward"], out["reason"], out["judge_calls"], out["answer_rule"]),
+                         (0.0, "no_answer", 0, "placeholder"))
+
+    def test_near_miss(self):
+        s = "Mirrors reflect.\n\n**Answer:** Gamma rays and X-rays\nboth pass.\n\nThanks."               # 2:2133:7
+        self.assertEqual(extract("bold", s)["answer"], "Answer:")
+        e = extract("bold", s, near_miss=True)
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]), ("Gamma rays and X-rays\nboth pass.", False, "bold_label"))
+        self.assertEqual(extract("bold", "**Answer:** **4**", near_miss=True)["rule"], "requested")   # last bold no label
+        s = "Sine and cosine differ by a phase.\n\n(Periodic oscillation (not a pulse).)"             # 1:2946:2
+        self.assertIsNone(extract("dparen", s)["answer"])
+        e = extract("dparen", s, near_miss=True)
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]), ("Periodic oscillation (not a pulse).", False,
+                                                                     "paren_paragraph"))
+        for s in ("(a) first.\n\n(b) second.", "Text.\n\n(True) and more"):    # not one pair around the paragraph
+            self.assertIsNone(extract("dparen", s, near_miss=True)["answer"])
+        e = extract("answer_is_sq", "[Alpha particles]", near_miss=True)                                 # 2:2579:0
+        self.assertEqual((e["answer"], e["format_ok"], e["rule"]), ("Alpha particles", False, "bracket_paragraph"))
+        self.assertIsNone(extract("answer_is_sq", "[Alpha particles]")["answer"])
+        e = extract("answer_is_sq", "[X]", near_miss=True, placeholders=True)                            # 1:116:6
+        self.assertEqual((e["answer"], e["rule"]), (None, "placeholder"))
+        self.assertIsNone(extract("answer_is_sq", "\\[x = 1\\]", near_miss=True)["answer"])     # display math
+        e = extract("dparen", "(4)\n\n\\boxed{5}", near_miss=True)                # the fallback that ends later
+        self.assertEqual((e["answer"], e["rule"]), ("5", "fallback"))
+        j = Scripted([STATED] * 3, [{"issues": []}])
+        out = run({**ROW, "answer_format": "dparen"}, "Done.\n\n(4)", j, RewardSettings(near_miss_fallbacks=True))
+        self.assertEqual((out["answer"], out["reward"], out["answer_rule"]), ("4", 0.9, "paren_paragraph"))
+
+
+class PartialCredit(unittest.TestCase):
+    TWO = {**ROW, "points_final": ["The sum is 4.", "It is even."]}
+    HALF = {"points": [{"n": 1, "evidence": "4", "explanation": "x", "status": "stated"},
+                       {"n": 2, "evidence": "", "explanation": "x", "status": "missing"}]}
+    NONE = {"points": [{"n": 1, "evidence": "", "explanation": "x", "status": "missing"},
+                       {"n": 2, "evidence": "4", "explanation": "x", "status": "contradicted"}]}
+
+    def test_wrong_gets_stated_share_of_the_first_run(self):
+        s = RewardSettings(partial_credit=0.05)
+        out = run(self.TWO, RESPONSE, Scripted([self.HALF]), s)
+        self.assertEqual((out["reward"], out["reason"], out["points_stated"], out["points_total"], out["judge_calls"]),
+                         (0.025, "wrong", 1, 2, 1))
+        out = run(self.TWO, RESPONSE, Scripted([self.NONE]), s)
+        self.assertEqual((out["reward"], out["points_stated"]), (0.0, 0))
+        both = {"points": [dict(p, status="stated", evidence="4") for p in self.HALF["points"]]}
+        out = run(self.TWO, RESPONSE, Scripted([both, self.HALF]), s)          # first run all stated, second not
+        self.assertEqual((out["reward"], out["correct_runs"]), (0.05, [True, False]))
+        out = run(self.TWO, RESPONSE, Scripted([self.HALF]))                    # off: 0
+        self.assertEqual((out["reward"], out["points_stated"]), (0.0, 1))
+
+    def test_no_answer_precheck_failed_call_stay_zero(self):
+        s = RewardSettings(partial_credit=0.05, attempts=1)
+        self.assertEqual(run(self.TWO, "The sum is 4.", NoJudge(), s)["reward"], 0.0)
+        self.assertEqual(run(self.TWO, "x " + "ab" * 150 + "\\boxed{4}", NoJudge(), s)["reason"], "precheck")
+        out = run(self.TWO, RESPONSE, Scripted([self.HALF, "not json"]), RewardSettings(partial_credit=0.05, attempts=1,
+                                                                                         stop_correctness_early=False))
+        self.assertEqual((out["reward"], out["reason"]), (0.0, "failed_call"))
+
+    def test_limit(self):
+        RewardSettings(partial_credit=0.0999)
+        for bad in (0.1, 0.5, -0.01):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                RewardSettings(partial_credit=bad)
+
+
+class Timed(Scripted):
+    """Scripted, and each reply takes `seconds[kind]` (a list per call, or one number). Logs (kind, start, end)."""
+
+    def __init__(self, correctness=(), chunk=(), seconds=None, meta=None):
+        super().__init__(correctness, chunk)
+        self.seconds, self.meta, self.spans = seconds or {}, meta, []
+
+    async def complete(self, messages, response_format):
+        kind = "chunk" if "<chunk>" in messages[1]["content"] else "correctness"
+        d = self.seconds.get(kind, 0.0)
+        d = d.pop(0) if isinstance(d, list) else d
+        t = asyncio.get_running_loop().time()
+        self.spans.append([kind, t, None])
+        await asyncio.sleep(d)
+        self.spans[-1][2] = asyncio.get_running_loop().time()
+        reply = await super().complete(messages, response_format)
+        return (reply, dict(self.meta)) if self.meta else reply
+
+
+EARLY = RewardSettings(chunks_after_first_correct=True)
+
+
+class CallHandling(unittest.TestCase):
+    def test_chunks_start_after_run_1_and_rewards_match(self):
+        j = Timed([STATED] * 3, [{"issues": [issue("2 + 2 = 4")]}], {"correctness": 0.05, "chunk": 0.08})
+        out = run(ROW, RESPONSE, j, EARLY)
+        self.assertEqual([k for k, _, _ in j.spans], ["correctness", "correctness", "chunk", "correctness"])
+        self.assertAlmostEqual(j.spans[2][1], j.spans[1][1], delta=0.02)     # the chunk call starts with run 2
+        late = run(ROW, RESPONSE, Timed([STATED] * 3, [{"issues": [issue("2 + 2 = 4")]}],
+                                        {"correctness": 0.05, "chunk": 0.08}))
+        for k in ("reward", "reason", "n", "correct_runs", "judge_calls"):
+            self.assertEqual(out[k], late[k], k)
+        self.assertEqual((out["reward"], out["judge_calls"], out["cancelled_calls"]), (0.8, 4, 0))
+        self.assertLess(out["judge_wall_seconds"], late["judge_wall_seconds"] - 0.05)   # 0.15 vs 0.23
+
+    def test_run_2_wrong_cancels_the_running_chunk_call(self):
+        j = Timed([STATED, MISSING], [{"issues": []}], {"correctness": 0.03, "chunk": 1.0})
+        out = run(ROW, RESPONSE, j, EARLY)
+        self.assertEqual((out["reward"], out["reason"], out["correct_runs"]), (0.0, "wrong", [True, False]))
+        self.assertEqual((out["judge_calls"], out["cancelled_calls"], out["n"], out["issues"]), (3, 1, None, []))
+        self.assertEqual(out["chunks"][0]["status"], "cancelled")
+        self.assertAlmostEqual(out["chunks"][0]["seconds"], 0.03, delta=0.02)   # ran alongside run 2 only
+        self.assertLess(out["judge_wall_seconds"], 0.5)
+
+    def test_finished_chunk_results_are_ignored_on_a_wrong_answer(self):
+        """The chunk call finished (here: failed, a bad reply 3 times) before run 3 said not correct: no failed call,
+        no issues, reason wrong."""
+        j = Timed([STATED, STATED, MISSING], ["not json"] * 3, {"correctness": 0.05, "chunk": 0.001})
+        out = run(ROW, RESPONSE, j, EARLY)
+        self.assertEqual((out["reward"], out["reason"], out["failed_calls"], out["cancelled_calls"]), (0.0, "wrong", [], 0))
+        self.assertEqual(out["chunks"][0]["status"], "ignored")
+
+    def test_run_1_wrong_or_failed_starts_no_chunk_call(self):
+        out = run(ROW, RESPONSE, Timed([MISSING]), EARLY)
+        self.assertEqual((out["judge_calls"], out["chunks"]), (1, []))
+        out = run(ROW, RESPONSE, Timed(["bad"] * 3), EARLY)
+        self.assertEqual((out["reason"], out["judge_calls"], out["chunks"]), ("failed_call", 1, []))
+
+    def test_no_retry_on_length(self):
+        length = {"finish_reason": "length"}
+        out = run(ROW, RESPONSE, Timed(['{"points": [', STATED], meta=length), RewardSettings(no_retry_on_length=True))
+        self.assertEqual((out["reason"], len(out["judge_log"][0]["tries"])), ("failed_call", 1))
+        self.assertIn("not retried", out["judge_log"][0]["tries"][0]["error"])
+        out = run(ROW, RESPONSE, Timed(['{"points": [', STATED, STATED, STATED], [{"issues": []}], meta=length))
+        self.assertEqual((out["reason"], len(out["judge_log"][0]["tries"])), ("ok", 2))     # off: retried
+        stop = {"finish_reason": "stop"}                                                     # other failures: 3 tries
+        out = run(ROW, RESPONSE, Timed(["bad", "bad", STATED, STATED, STATED], [{"issues": []}], meta=stop),
+                  RewardSettings(no_retry_on_length=True))
+        self.assertEqual((out["reason"], len(out["judge_log"][0]["tries"])), ("ok", 3))
+
+    def test_reasoning_failed_gets_the_highest_bin(self):
+        s = RewardSettings(reasoning_failed_highest_bin=True)
+        out = run(ROW, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), s)
+        self.assertEqual((out["reward"], out["reason"], out["failed_calls"]), (0.5, "reasoning_failed", ["chunk_0"]))
+        out = run({**ROW, "answer_format": "bold"}, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), s)   # fallback
+        self.assertEqual((out["reward"], out["reason"]), (0.4, "reasoning_failed"))
+        out = run(ROW, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3))                                     # off
+        self.assertEqual((out["reward"], out["reason"]), (0.0, "failed_call"))
+        out = run(ROW, RESPONSE, Scripted([STATED, "bad", "bad", "bad"]), s)       # a correctness call: failed_call
+        self.assertEqual((out["reward"], out["reason"]), (0.0, "failed_call"))
 
 
 class EndToEnd(unittest.TestCase):

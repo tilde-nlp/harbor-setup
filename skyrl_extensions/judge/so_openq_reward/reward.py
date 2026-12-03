@@ -7,13 +7,19 @@ Order (each step can end it):
      stop_correctness_early (default) one after another, stopping as soon as the verdict is decided (rule
      "all": at the first run that is not correct) or a call fails; otherwise all of them, concurrently
   4. chunk check: one science_chunks_v2 call per chunk (skipped when the answer is wrong, unless
-     check_chunks_when_wrong); n from the valid major issues, merged where their evidence overlaps
-  5. R = failed_call_reward                 if any judge call failed after `attempts` tries
-     R = 0                                  if the answer is not correct
+     check_chunks_when_wrong); n from the valid major issues, merged where their evidence overlaps.
+     chunks_after_first_correct: the chunk calls start once run 1 says correct, alongside runs 2 and 3; if a later
+     run says not correct (or fails) they are cancelled and their results ignored (status cancelled / ignored)
+  5. R = bins[-1] value - format penalty    if a chunk call failed on an answer correct in every run and
+                                            reasoning_failed_highest_bin (reason "reasoning_failed")
+     R = failed_call_reward                 if any judge call failed after `attempts` tries
+     R = 0                                  if the answer is not correct (partial_credit * stated / points of the
+                                            first correctness run, if partial_credit is set)
      R = bin value of n - format_penalty * (answer found only by the fallback), not below 0
 Minor issues are logged and never change R.
 """
 import asyncio
+import time
 
 from . import chunks as ch
 from . import correctness as cr
@@ -52,8 +58,13 @@ def final_reward(c, s):
     if c["answer"] is None:
         return 0.0, "no_answer"
     if c["failed_calls"]:
+        if (s.reasoning_failed_highest_bin and c["correct"]
+                and all(f.startswith("chunk_") for f in c["failed_calls"])):
+            return round(max(0.0, s.bins[-1][2] - s.format_penalty * (not c["format_ok"])), 6), "reasoning_failed"
         return s.failed_call_reward, "failed_call"
     if not c["correct"]:
+        if s.partial_credit and c.get("points_total"):
+            return round(s.partial_credit * c["points_stated"] / c["points_total"], 6), "wrong"
         return 0.0, "wrong"
     _, value = bin_of(c["n"], s.bins)
     return round(max(0.0, value - s.format_penalty * (not c["format_ok"])), 6), "ok"
@@ -63,36 +74,65 @@ async def ascore(row, response, judge, settings=None):
     s = settings or RewardSettings()
     c = {"uuid": row.get("uuid"), "precheck": precheck(response, s.precheck_unit_chars, s.precheck_min_repeat_chars),
          "requested_format": row.get("answer_format"), "answer": None, "format_ok": False, "matched_format": None,
+         "answer_rule": None, "points_total": None, "points_stated": None,
          "correct": None, "correct_runs": [], "correctness": [], "n_chunks": None, "chunks": [], "issues": [],
          "invalid_issues": [], "n": None, "n_measure": "chunk" if s.window_chars is None else f"window {s.window_chars}",
-         "bin": None, "failed_calls": [], "judge_calls": 0, "judge_log": []}
+         "bin": None, "failed_calls": [], "judge_calls": 0, "judge_log": [], "cancelled_calls": 0,
+         "judge_wall_seconds": None}
+    t0 = []                                       # monotonic time of the first judge call
 
     def done():
         if c["n"] is not None:
             c["bin"] = bin_of(c["n"], s.bins)[0]
+        if t0:                                    # first judge call -> last result (or the cancellation)
+            c["judge_wall_seconds"] = round(time.monotonic() - t0[0], 3)
         c["reward"], c["reason"] = final_reward(c, s)
         return c
 
     if c["precheck"]["fired"]:
         return done()
-    e = extract(row.get("answer_format"), clean(response))
-    c.update(answer=e["answer"], format_ok=e["format_ok"], matched_format=e["matched_format"])
+    e = extract(row.get("answer_format"), clean(response), dparen_final=s.dparen_final_close,
+                placeholders=s.placeholder_no_answer, near_miss=s.near_miss_fallbacks,
+                answer_is_any_case=s.answer_is_sq_any_case)
+    c.update(answer=e["answer"], format_ok=e["format_ok"], matched_format=e["matched_format"], answer_rule=e["rule"])
     if e["answer"] is None:
         return done()
 
     question = question_of(row)
     rec = {"question": question, "points": points_of(row), "answer": e["answer"]}
     msgs = cr.messages(rec)
+    retry_length = not s.no_retry_on_length
+
+    def call(m, out_model, check, r, log=None):
+        if not t0:
+            t0.append(time.monotonic())
+        return ask(judge, m, out_model, check, r, s.attempts, retry_length, log)
+
+    def start_chunks():
+        """Every chunk call as a task. -> (texts, ranges, tasks, logs, started)."""
+        clean_text, ranges = ch.chunk_ranges(response, s.chunk_chars)   # ranges: in the response without special tokens
+        texts = [clean_text[a:b] for a, b in ranges]
+        logs, started = [[] for _ in texts], [None] * len(texts)
+
+        async def one(k):
+            started[k] = time.monotonic()
+            r = {"question": question, "chunk": texts[k]}
+            return await call(ch.messages(r), ch.Output, ch.check, r, logs[k])
+        return texts, ranges, [asyncio.ensure_future(one(k)) for k in range(len(texts))], logs, started
+
+    early = s.chunks_after_first_correct and s.stop_correctness_early and not s.check_chunks_when_wrong
+    chunk_state = None
     if s.stop_correctness_early:
         res = []
         while len(res) < s.correctness_runs:
-            res.append(await ask(judge, msgs, cr.Output, cr.check, rec, s.attempts))
+            res.append(await call(msgs, cr.Output, cr.check, rec))
             verdicts = [None if a is None else cr.correct(a) for a, _ in res]
+            if early and chunk_state is None and verdicts == [True]:
+                chunk_state = start_chunks()               # alongside runs 2 and 3
             if None in verdicts or decided(verdicts, s.correctness_rule, s.correctness_runs):
                 break
     else:
-        res = await asyncio.gather(*(ask(judge, msgs, cr.Output, cr.check, rec, s.attempts)
-                                     for _ in range(s.correctness_runs)))
+        res = await asyncio.gather(*(call(msgs, cr.Output, cr.check, rec) for _ in range(s.correctness_runs)))
     for k, (answers, log) in enumerate(res, 1):
         c["judge_calls"] += 1
         c["judge_log"].append({"call": f"correctness_{k}", "tries": log})
@@ -100,19 +140,21 @@ async def ascore(row, response, judge, settings=None):
             c["failed_calls"].append(f"correctness_{k}")
         c["correct_runs"].append(None if answers is None else cr.correct(answers))
         c["correctness"].append(None if answers is None else answers["points"])
-    if c["failed_calls"]:
-        return done()
-    # runs not made (stopped early) cannot change the verdict: filling them either way gives the same result
-    c["correct"] = combine(c["correct_runs"] + [False] * (s.correctness_runs - len(c["correct_runs"])),
-                           s.correctness_rule)
-    if not c["correct"] and not s.check_chunks_when_wrong:
+    c["points_total"] = len(rec["points"])
+    if c["correctness"] and c["correctness"][0] is not None:          # partial credit: the first run's verdicts
+        c["points_stated"] = sum(p["status"] == "stated" for p in c["correctness"][0])
+    if not c["failed_calls"]:
+        # runs not made (stopped early) cannot change the verdict: filling them either way gives the same result
+        c["correct"] = combine(c["correct_runs"] + [False] * (s.correctness_runs - len(c["correct_runs"])),
+                               s.correctness_rule)
+    if c["failed_calls"] or (not c["correct"] and not s.check_chunks_when_wrong):
+        if chunk_state is not None:
+            await cancel_chunks(c, chunk_state)
         return done()
 
-    clean_text, ranges = ch.chunk_ranges(response, s.chunk_chars)   # ranges: in the response without special tokens
-    texts = [clean_text[a:b] for a, b in ranges]
+    texts, ranges, tasks, logs, _ = chunk_state or start_chunks()
     c["n_chunks"] = len(texts)
-    recs = [{"question": question, "chunk": t} for t in texts]
-    res = await asyncio.gather(*(ask(judge, ch.messages(r), ch.Output, ch.check, r, s.attempts) for r in recs))
+    res = await asyncio.gather(*tasks)
     valid_per_chunk = []
     for k, ((answers, log), t) in enumerate(zip(res, texts)):
         c["judge_calls"] += 1
@@ -134,6 +176,27 @@ async def ascore(row, response, judge, settings=None):
         for info, n in zip(c["chunks"], per_chunk):
             info["n_major_merged"] = n
     return done()
+
+
+async def cancel_chunks(c, state):
+    """chunks_after_first_correct, the answer is not correct after all (or a correctness call failed): cancel the chunk
+    calls still running and ignore every chunk result. Each is logged: status cancelled (seconds: how long it had run,
+    from its first try) or ignored (it had finished)."""
+    texts, ranges, tasks, logs, started = state
+    now = time.monotonic()
+    running = [not t.done() for t in tasks]
+    for t, run in zip(tasks, running):
+        if run:
+            t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    c["n_chunks"] = len(texts)
+    for k, (t, run) in enumerate(zip(texts, running)):
+        c["judge_calls"] += 1
+        c["cancelled_calls"] += run
+        c["judge_log"].append({"call": f"chunk_{k}", "tries": logs[k]})
+        c["chunks"].append({"chunk_idx": k, "start": ranges[k][0], "end": ranges[k][1], "chars": len(t),
+                            "status": "cancelled" if run else "ignored",
+                            **({"seconds": round(now - started[k], 3) if started[k] is not None else 0.0} if run else {})})
 
 
 def score(row, response, judge, settings=None):

@@ -3,6 +3,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
+PARTIAL_CREDIT_LIMIT = 0.1
+
 # (lowest n, highest n or None = no upper limit, reward before the format penalty)
 Bin = Tuple[int, Optional[int], float]
 
@@ -29,9 +31,32 @@ class RewardSettings:
     check_chunks_when_wrong: bool = False
     # judge calls: tries per call when the reply is not valid JSON for the schema, fails the code check, or errors
     attempts: int = 3
+    # judge call handling (harbor-setup additions, all off = the export's behaviour):
+    # start the chunk calls as soon as correctness run 1 says correct, alongside runs 2 and 3; cancel them (and ignore
+    # their results) if a later run says not correct. Same rewards. Only with stop_correctness_early and without
+    # check_chunks_when_wrong (otherwise no effect)
+    chunks_after_first_correct: bool = False
+    # a try whose reply ended at max_tokens (finish_reason "length") is not retried: the call fails at that try
+    no_retry_on_length: bool = False
+    # a failed chunk call on an answer correct in every run: the highest (worst) bin's value, minus the format penalty,
+    # with reason "reasoning_failed", instead of failed_call_reward. A failed correctness call keeps failed_call_reward
+    reasoning_failed_highest_bin: bool = False
     # precheck (science_v2 rule): a 1..unit_chars pattern repeated back to back over >= min_repeat_chars
     precheck_unit_chars: int = 10
     precheck_min_repeat_chars: int = 200
+    # extractor changes (extract.py docstring), all off = the export's extractor. harbor-setup additions.
+    # ((X)) not found by the strict rule: the last "((" to the final "))" (an answer with unbalanced parentheses)
+    dparen_final_close: bool = False
+    # an answer that is a placeholder (X, answer, your answer here, final answer) is no answer: R = 0, no judge call
+    placeholder_no_answer: bool = False
+    # bold label "**Answer:** text", "(answer)" as the last paragraph for ((X)) and "[answer]" as the last paragraph for
+    # "Answer is [X]": fallback format, format penalty
+    near_miss_fallbacks: bool = False
+    # "Answer is [X]" also as "answer is [X]" in any case: the requested format
+    answer_is_sq_any_case: bool = False
+    # a wrong answer gets partial_credit * (points "stated" in the first correctness run / points); 0 = off. Below
+    # PARTIAL_CREDIT_LIMIT, the lowest reward of a correct answer in so_openq_points (1 - 0.6 - 0.1 - 0.2 length)
+    partial_credit: float = 0.0
 
     def __post_init__(self):
         lo = 0
@@ -43,6 +68,9 @@ class RewardSettings:
             raise ValueError("the last bin must be open (highest n = None)")
         if self.correctness_rule not in ("all", "majority"):
             raise ValueError("correctness_rule: 'all' or 'majority'")
+        if not 0.0 <= self.partial_credit < PARTIAL_CREDIT_LIMIT:
+            raise ValueError("partial_credit must be >= 0 and below {} (the lowest reward of a correct answer), got {}"
+                             .format(PARTIAL_CREDIT_LIMIT, self.partial_credit))
         if self.correctness_runs < 1 or self.attempts < 1 or self.chunk_chars < 1:
             raise ValueError("correctness_runs, attempts and chunk_chars must be >= 1")
 
