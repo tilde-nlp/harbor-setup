@@ -14,7 +14,9 @@ For every rollout (joined from its "rollout" and "trainer" records by id):
     env's (the text it judged); the reward alone cannot tell, most rewards are 0
   - final reward - env reward = -(length penalty): for every rollout with applies_to all; for correct ones with
     applies_to correct, 0 for the others (minus the DAPO overlong term if that was on); and the reward the trainer
-    got = the env's reward
+    got = the env's reward. For a rollout whose judge call failed and whose reward was replaced (failed_call neutral)
+    this holds for reward_before_neutral, and reward_final = the mean final reward of the other rollouts of its group
+    (same step and dataset index), 0 if all of them failed
   - the judge's reasoning text is not empty, for every judge call made
   - how many rollouts stopped at the generation cap
 Exit code 1 if any check fails.
@@ -47,6 +49,7 @@ def verify(d, steps=None):
     """-> (problems: list of str, summary: dict)."""
     problems, s = [], collections.Counter()
     metas = {}
+    neutral, others = [], collections.defaultdict(list)   # failed_call neutral: (step, index, id, reward); the rest
     for step in steps or rollout_log.steps(d):
         for rid, j in rollout_log.join(rollout_log.load(d, step)).items():
             r, t = j["rollout"], j["trainer"]
@@ -82,7 +85,7 @@ def verify(d, steps=None):
                                 "judged one ({} chars)".format(rid, t["response_chars"], r["response_chars"]))
             else:
                 s["same_response"] += 1
-            ok = r["reason"] in ("ok", "reasoning_failed")   # a correct answer (the length term's "ok")
+            ok = r["reason"] in ("ok", "reasoning_failed")   # a correct answer; reasoning_failed: runs before it was removed
             s["at_cap"] += bool(t["at_cap"])
             s["correct"] += ok
             ramp, penalty = expected_penalty(r["reward_env"], ok, t["tokens"], lp)
@@ -95,13 +98,27 @@ def verify(d, steps=None):
             if abs(penalty - t["length_penalty"]) > TOL:
                 problems.append("{}: length penalty {} recorded, {} recomputed".format(rid, t["length_penalty"], penalty))
             everyone = lp.get("applies_to", "correct") == "all"
-            diff, want = t["reward_final"] - r["reward_env"], -(penalty if ok or everyone else 0.0) - t["overlong_penalty"]
+            before = t["reward_before_neutral"] if t.get("failed_call_neutral") else t["reward_final"]
+            if t.get("failed_call_neutral"):
+                s["neutral"] += 1
+                if r["reason"] != "failed_call":
+                    problems.append("{}: reward replaced (failed_call neutral) but the env verdict is {}".format(rid, r["reason"]))
+                neutral.append((step, r["index"], rid, t["reward_final"]))
+            else:
+                others[(step, r["index"])].append(t["reward_final"])
+            diff, want = before - r["reward_env"], -(penalty if ok or everyone else 0.0) - t["overlong_penalty"]
             if abs(diff - want) > TOL:
                 problems.append("{}: final - env reward = {:.6f}, expected {:.6f} ({})".format(
                     rid, diff, want, "-length penalty" if ok or everyone else "not correct: 0"))
             s["negative"] += t["reward_final"] < 0
             s["penalised"] += penalty > 0
             s["overlong"] += t["overlong_penalty"] > 0
+    for step, index, rid, got in neutral:
+        rest = others[(step, index)]
+        want = sum(rest) / len(rest) if rest else 0.0
+        if abs(got - want) > TOL:
+            problems.append("{}: failed_call neutral reward {} but the other {} of its group average {}".format(
+                rid, got, len(rest), want))
     return problems, dict(s)
 
 
@@ -124,6 +141,8 @@ def main():
                                                                          n - s.get("no_trainer_record", 0)))
     if s.get("negative"):
         print("{} rollouts with a negative final reward".format(s["negative"]))
+    if s.get("neutral"):
+        print("{} rollouts with a failed judge call given the group mean (failed_call neutral)".format(s["neutral"]))
     if s.get("overlong"):
         print("{} rollouts with the DAPO overlong term".format(s["overlong"]))
     if s.get("no_trainer_record"):

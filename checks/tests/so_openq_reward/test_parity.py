@@ -41,11 +41,13 @@ class ReplayJudge:
     def __init__(self, replies):
         self.queue = collections.defaultdict(collections.deque)
         self.rf = {}
+        self.options = []           # the options of each call (new settings on: max_tokens, repetition)
         for r in replies:
             self.queue[r["messages_sha256"]].append(r["content"])
             self.rf[r["messages_sha256"]] = r["response_format_sha256"]
 
-    async def complete(self, messages, response_format):
+    async def complete(self, messages, response_format, **options):
+        self.options.append((messages[0]["content"][:40], options))
         key = sha(messages)
         if not self.queue.get(key):
             raise AssertionError("no stored reply for these messages: the prompt differs from the original run")
@@ -122,16 +124,23 @@ class Parity(unittest.TestCase):
                                          "correct runs, n, reward")
 
     def test_call_handling_on(self):
-        """chunks_after_first_correct, no_retry_on_length and reasoning_failed_highest_bin on: the same 123 rewards and
+        """chunks_after_first_correct, no_retry_on_length and the judge reply settings of so_openq_points.yaml on
+        (repetition check, time limit, max_tokens per call type, failed_call neutral): the same 123 rewards and
         correctness runs as the default order; chunk calls start after run 1 and are cancelled when run 2 or 3 says
-        not correct."""
-        on = RewardSettings(chunks_after_first_correct=True, no_retry_on_length=True, reasoning_failed_highest_bin=True)
+        not correct; each call gets its type's max_tokens."""
+        on = RewardSettings(chunks_after_first_correct=True, no_retry_on_length=True, stream_repetition_check=True,
+                            call_timeout_s=600, correctness_max_tokens=4096, chunk_max_tokens=10240,
+                            failed_call="neutral")
         calls = {"default": 0, "on": 0, "cancelled": 0}
         for e in self.expected:
             row, resp = self.rows[e["uuid"]], self.responses[e["uuid"]]
             for k in (1, 2, 3):
                 default = asyncio.run(ascore(row, resp, self.judge(e["uuid"], k)))
-                out = asyncio.run(ascore(row, resp, self.judge(e["uuid"], k), on))
+                j = self.judge(e["uuid"], k)
+                out = asyncio.run(ascore(row, resp, j, on))
+                for head, opts in j.options:
+                    want = 4096 if head.startswith("You check a model's final answer") else 10240
+                    self.assertEqual((opts["max_tokens"], opts["repetition"].every), (want, 300))
                 for f in ("reward", "reason", "correct_runs", "n", "failed_calls"):
                     self.assertEqual(out[f], default[f], f"step {e['step']} run {k}: {f}")
                 self.assertEqual(out["reward"], e["reward_by_chunk_run"][k - 1])

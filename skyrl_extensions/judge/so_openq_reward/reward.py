@@ -10,13 +10,15 @@ Order (each step can end it):
      check_chunks_when_wrong); n from the valid major issues, merged where their evidence overlaps.
      chunks_after_first_correct: the chunk calls start once run 1 says correct, alongside runs 2 and 3; if a later
      run says not correct (or fails) they are cancelled and their results ignored (status cancelled / ignored)
-  5. R = bins[-1] value - format penalty    if a chunk call failed on an answer correct in every run and
-                                            reasoning_failed_highest_bin (reason "reasoning_failed")
-     R = failed_call_reward                 if any judge call failed after `attempts` tries
+  5. R = failed_call_reward                 if any judge call failed after its tries (a correctness or a chunk call;
+                                            with failed_call "neutral" the trainer replaces it: judges.SoOpenQ)
      R = 0                                  if the answer is not correct (partial_credit * stated / points of the
                                             first correctness run, if partial_credit is set)
      R = bin value of n - format_penalty * (answer found only by the fallback), not below 0
 Minor issues are logged and never change R.
+Each judge call: CallOptions from the settings (judge.ask): max_tokens per call type (correctness_max_tokens,
+chunk_max_tokens), the streamed repetition check (stream_repetition_check), the time limit per try (call_timeout_s).
+out["ended"]: how many tries ended early, by why: repetition, timeout, max_tokens.
 """
 import asyncio
 import time
@@ -24,11 +26,14 @@ import time
 from . import chunks as ch
 from . import correctness as cr
 from .extract import extract
-from .judge import ask
+from .judge import CallOptions, Repetition, ask
 from .precheck import clean, precheck
 from .question import question_of
 from .settings import RewardSettings
 from .severity import bin_of, compute_n
+
+
+ENDED = ("repetition", "timeout", "max_tokens")   # why a try ended early (judge.ask)
 
 
 def points_of(row):
@@ -58,9 +63,6 @@ def final_reward(c, s):
     if c["answer"] is None:
         return 0.0, "no_answer"
     if c["failed_calls"]:
-        if (s.reasoning_failed_highest_bin and c["correct"]
-                and all(f.startswith("chunk_") for f in c["failed_calls"])):
-            return round(max(0.0, s.bins[-1][2] - s.format_penalty * (not c["format_ok"])), 6), "reasoning_failed"
         return s.failed_call_reward, "failed_call"
     if not c["correct"]:
         if s.partial_credit and c.get("points_total"):
@@ -85,7 +87,7 @@ async def ascore(row, response, judge, settings=None):
          "correct": None, "correct_runs": [], "correctness": [], "n_chunks": None, "chunks": [], "issues": [],
          "invalid_issues": [], "n": None, "n_measure": "chunk" if s.window_chars is None else f"window {s.window_chars}",
          "bin": None, "failed_calls": [], "judge_calls": 0, "judge_log": [], "cancelled_calls": 0,
-         "judge_wall_seconds": None}
+         "judge_wall_seconds": None, "ended": dict.fromkeys(ENDED, 0)}
     t0 = []                                       # monotonic time of the first judge call
 
     def done():
@@ -93,6 +95,10 @@ async def ascore(row, response, judge, settings=None):
             c["bin"] = bin_of(c["n"], s.bins)[0]
         if t0:                                    # first judge call -> last result (or the cancellation)
             c["judge_wall_seconds"] = round(time.monotonic() - t0[0], 3)
+        for call_log in c["judge_log"]:
+            for t in call_log["tries"]:
+                if t.get("ended") in c["ended"]:
+                    c["ended"][t["ended"]] += 1
         c["reward"], c["reason"] = final_reward(c, s)
         return c
 
@@ -107,11 +113,16 @@ async def ascore(row, response, judge, settings=None):
     rec = {"question": question, "points": points_of(row), "answer": e["answer"]}
     msgs = cr.messages(rec)
     retry_length = not s.no_retry_on_length
+    rep = (Repetition(s.repetition_check_chars, s.precheck_unit_chars, s.precheck_min_repeat_chars)
+           if s.stream_repetition_check else None)
+    opts = {kind: CallOptions(max_tokens=n, repetition=rep, timeout_s=s.call_timeout_s)
+            for kind, n in (("correctness", s.correctness_max_tokens), ("chunk", s.chunk_max_tokens))}
 
     def call(m, out_model, check, r, log=None):
         if not t0:
             t0.append(time.monotonic())
-        return ask(judge, m, out_model, check, r, s.attempts, retry_length, log)
+        kind = "correctness" if out_model is cr.Output else "chunk"
+        return ask(judge, m, out_model, check, r, s.attempts, retry_length, log, opts[kind])
 
     def start_chunks():
         """Every chunk call as a task. -> (texts, ranges, tasks, logs, started)."""

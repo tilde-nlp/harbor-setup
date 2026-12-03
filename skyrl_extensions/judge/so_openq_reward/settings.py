@@ -36,11 +36,24 @@ class RewardSettings:
     # their results) if a later run says not correct. Same rewards. Only with stop_correctness_early and without
     # check_chunks_when_wrong (otherwise no effect)
     chunks_after_first_correct: bool = False
-    # a try whose reply ended at max_tokens (finish_reason "length") is not retried: the call fails at that try
+    # a try whose reply ended at max_tokens (finish_reason "length") is not retried: the call fails at that try. Not for
+    # a garbage try (stream_repetition_check): that one is always retried
     no_retry_on_length: bool = False
-    # a failed chunk call on an answer correct in every run: the highest (worst) bin's value, minus the format penalty,
-    # with reason "reasoning_failed", instead of failed_call_reward. A failed correctness call keeps failed_call_reward
-    reasoning_failed_highest_bin: bool = False
+    # stream every judge reply and run the repetition check (the precheck's rule on the reasoning and on the reply as
+    # received, judge.Repetition) every repetition_check_chars characters; when it fires the request is cancelled and
+    # the try is garbage: always retried, up to `attempts`, also when it ended at max_tokens
+    stream_repetition_check: bool = False
+    repetition_check_chars: int = 300
+    # seconds per try of a judge call; a try that reaches it is cancelled and retried once, a second one fails the call.
+    # None = no limit
+    call_timeout_s: Optional[float] = None
+    # output tokens (reasoning + JSON) of a correctness call and of a chunk call; None = the judge's own max_tokens
+    correctness_max_tokens: Optional[int] = None
+    chunk_max_tokens: Optional[int] = None
+    # a sample whose judge call failed after its tries: "zero" = its reward is the env's (failed_call_reward); "neutral" =
+    # the trainer sets it to the mean reward of the other samples of its group, so its advantage is 0 (judges.SoOpenQ.
+    # failed_neutral). Read by the trainer hook, not by this package: the env's reward is failed_call_reward either way
+    failed_call: str = "zero"
     # precheck (science_v2 rule): a 1..unit_chars pattern repeated back to back over >= min_repeat_chars
     precheck_unit_chars: int = 10
     precheck_min_repeat_chars: int = 200
@@ -76,6 +89,15 @@ class RewardSettings:
                              .format(PARTIAL_CREDIT_LIMIT, self.partial_credit))
         if self.correctness_runs < 1 or self.attempts < 1 or self.chunk_chars < 1:
             raise ValueError("correctness_runs, attempts and chunk_chars must be >= 1")
+        if self.repetition_check_chars < 1:
+            raise ValueError("repetition_check_chars must be >= 1")
+        if self.call_timeout_s is not None and not self.call_timeout_s > 0:
+            raise ValueError("call_timeout_s must be > 0 or None, got {}".format(self.call_timeout_s))
+        for k in ("correctness_max_tokens", "chunk_max_tokens"):
+            if getattr(self, k) is not None and getattr(self, k) < 1:
+                raise ValueError("{} must be >= 1 or None, got {}".format(k, getattr(self, k)))
+        if self.failed_call not in ("zero", "neutral"):
+            raise ValueError("failed_call: 'zero' or 'neutral', got {!r}".format(self.failed_call))
 
 
 @dataclass(frozen=True)

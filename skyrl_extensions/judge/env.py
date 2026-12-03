@@ -17,7 +17,8 @@ Modelled on SkyRL's examples/train/llm_as_a_judge/llm_judge_env.py. What is diff
                                      runs as a coroutine on one event loop thread of the process, with one
                                      AsyncOpenAI client per server, round-robin; the same JUDGE_* settings. Its
                                      calls that still fail after their tries give the package's failed_call_reward
-                                     (0), are counted (environment/judge_reason_failed_call) and logged.
+                                     (0), are counted (environment/judge_reason_failed_call) and logged; with
+                                     judge.reward.failed_call neutral the trainer then gives them advantage 0.
     settings come from the config's `judge:` section, as JUDGE_* variables (launch/render.py -> job.env).
     SkyRL's typed env config has fields only for its own example (environment.skyrl_gym.llm_as_a_judge), so
     it is not used.
@@ -40,7 +41,9 @@ Logged per step, mean over the trajectories (environment/<name>):
     rule_reward, judge_rule_agree   only for judges with a rule (gsm8k): the rule-based reward of the same
                         completions, and how often judge and rule agree on reward > 0
     rollout log         judge.save_rollouts: every so_openq rollout and judge call on disk (rollout_log.py)
-    so_openq (pipeline) judge_reason_{precheck,no_answer,failed_call,reasoning_failed,wrong,ok} (shares, sum 1),
+    so_openq (pipeline) judge_reason_{precheck,no_answer,failed_call,wrong,ok} (shares, sum 1),
+                        judge_ended_{repetition,timeout,max_tokens} (tries per completion that ended early: the
+                        repetition check fired / the time limit / the token cap; so_openq_reward/judge.py ask),
                         judge_cancelled (chunk calls cancelled), judge_wall_seconds (first call -> last result), judge_calls and
                         judge_retries per completion, judge_format_ok (answers found), judge_correct (answers
                         judged), judge_n and judge_chunks (correct answers); judge_seconds is the whole pipeline.
@@ -243,13 +246,23 @@ class RoundRobinJudge:
             self.judges.append(OpenAIJudge(s, client=http))
         self._next = itertools.count()
 
-    async def complete(self, messages, response_format):
+    async def complete(self, messages, response_format, max_tokens=None, repetition=None):
         """-> (reply content, meta): the reasoning text (the server's separate field when a reasoning parser is on),
-        tokens, seconds, finish reason, server. The package keeps meta in each try's log (rollout log only)."""
+        tokens, seconds, finish reason, server. The package keeps meta in each try's log (rollout log only).
+        max_tokens: this call's limit (judge.reward correctness_max_tokens / chunk_max_tokens; None: judge.max_tokens).
+        repetition (judge.reward.stream_repetition_check): the reply is streamed and checked as it comes
+        (so_openq_reward/judge.py stream_reply); meta["ended"] says why it ended early."""
+        from skyrl_extensions.judge.so_openq_reward.judge import stream_reply
+
         j = self.judges[next(self._next) % len(self.judges)]
         start = time.monotonic()
+        request = j.request(messages, response_format, max_tokens)
         try:
-            resp = await j.client.chat.completions.create(**j.request(messages, response_format))
+            if repetition is not None:
+                content, meta = await stream_reply(j.client, request, repetition)
+                meta.update(seconds=round(time.monotonic() - start, 3), server=j.s.base_url)
+                return content, meta
+            resp = await j.client.chat.completions.create(**request)
         except Exception as e:
             try:
                 e.meta = {"seconds": round(time.monotonic() - start, 3), "server": j.s.base_url}

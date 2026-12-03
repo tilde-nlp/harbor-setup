@@ -11,7 +11,12 @@ the GRPO advantage is computed from):
        every rollout, of any judge and whether correct or not, within overlong_buffer_len tokens of the cap loses up
        to overlong_buffer_penalty_factor; it can take a reward below 0. Logged as overlong_penalty. The so_openq length
        term (length_penalty) is the other one: correct answers only, from start to end, at most max.
-    3. the rollout log's trainer records (rollout_log.py), one per so_openq rollout.
+    3. judge.reward.failed_call neutral: a rollout whose judge call failed (env_metrics judge_reason_failed_call = 1)
+       gets the mean reward of the other rollouts of its group (uid), after 1 and 2, so its advantage is 0; all of the
+       group failed: all 0 (judges.SoOpenQ.failed_neutral). Metrics so_openq_failed_neutral (rollouts replaced),
+       so_openq_failed_groups_all (groups where every rollout failed).
+    4. the rollout log's trainer records (rollout_log.py), one per so_openq rollout: reward_in (the env's),
+       reward_before_neutral and reward_final.
 RolloutMetaMixin: gives every env its rollout's step, sample index and dataset index (extras["rollout_meta"]), so the
 env's log record and the trainer's carry the same id.
 
@@ -103,6 +108,13 @@ class JudgePostprocessMixin:
         overlong = [overlong_penalty(n, max_length, algo.overlong_buffer_len, algo.overlong_buffer_penalty_factor)
                     if dapo else 0.0 for n in n_tokens]
         rewards = [r - o for r, o in zip(rewards, overlong)]
+        neutral = [None] * len(rewards)
+        if env_metrics and SoOpenQ.config()[0].failed_call == "neutral":
+            tids = generator_output.get("trajectory_ids")   # GRPO groups by uid; step-wise training: trajectory ids
+            groups = list(uids) if len(uids or []) == len(rewards) else [t.instance_id for t in tids] if tids else None
+            assert groups is not None, "failed_call neutral: no uid / trajectory id for each rollout, no GRPO groups"
+            rewards, neutral, m = SoOpenQ.failed_neutral(rewards, groups, env_metrics)
+            metrics.update(m)
         generator_output["rewards"] = [with_reward(orig, w, r) for orig, w, r in zip(skyrl_rewards, where, rewards)]
         self.all_metrics.update(metrics)
 
@@ -119,7 +131,11 @@ class JudgePostprocessMixin:
                     "tokens": n_tokens[i], "stop_reason": stops[i], "at_cap": stops[i] == "length",
                     "max_generate_length": max_length,
                     "reward_in": rewards_in[i], "ok": t["ok"], "ramp": t["ramp"], "length_penalty": t["penalty"],
-                    "overlong_penalty": overlong[i], "reward_final": rewards[i],
+                    "overlong_penalty": overlong[i],
+                    # failed_call neutral: the reward after the length / DAPO terms, replaced by reward_final
+                    "failed_call_neutral": neutral[i] is not None,
+                    "reward_before_neutral": None if neutral[i] is None else neutral[i]["reward_before"],
+                    "reward_final": rewards[i],
                     "response_sha256": None if text is None else rollout_log.text_sha256(text),
                     "response_chars": None if text is None else len(text)})
             self.all_metrics["environment/rollout_log_write_failures"] = rollout_log.failures()

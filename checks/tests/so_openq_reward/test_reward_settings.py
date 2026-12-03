@@ -66,12 +66,10 @@ class Settings(unittest.TestCase):
         s, _ = SoOpenQ.parse_reward({"answer_is_sq_any_case": True, "partial_credit": 0.05, "bold_at_end": True})
         self.assertEqual((s.answer_is_sq_any_case, s.partial_credit, s.bold_at_end), (True, 0.05, True))
         self.assertFalse(SETTINGS.bold_at_end)
-        s, _ = SoOpenQ.parse_reward({"chunks_after_first_correct": True, "no_retry_on_length": True,
-                                     "reasoning_failed_highest_bin": True})
-        self.assertEqual((s.chunks_after_first_correct, s.no_retry_on_length, s.reasoning_failed_highest_bin),
-                         (True, True, True))
+        s, _ = SoOpenQ.parse_reward({"chunks_after_first_correct": True, "no_retry_on_length": True})
+        self.assertEqual((s.chunks_after_first_correct, s.no_retry_on_length), (True, True))
         for bad in ({"placeholder_no_answer": "yes"}, {"no_retry_on_length": 1}, {"partial_credit": 0.1}, {"partial_credit": True},
-                    {"partial_credit": "0.05"}):
+                    {"partial_credit": "0.05"}, {"reasoning_failed_highest_bin": True}):   # the last: removed
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 SoOpenQ.parse_reward(bad)
 
@@ -84,6 +82,37 @@ class Settings(unittest.TestCase):
                     {"length_penalty": {"applies_to": "wrong", "max": 0.2, "start": 0, "end": 9}}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 SoOpenQ.parse_reward(bad)
+
+    def test_judge_reply_settings(self):
+        s, _ = SoOpenQ.parse_reward({"stream_repetition_check": True, "repetition_check_chars": 300,
+                                     "call_timeout_s": 600, "correctness_max_tokens": 4096,
+                                     "chunk_max_tokens": 10240, "failed_call": "neutral"})
+        self.assertEqual((s.stream_repetition_check, s.repetition_check_chars, s.call_timeout_s, s.correctness_max_tokens,
+                          s.chunk_max_tokens, s.failed_call), (True, 300, 600.0, 4096, 10240, "neutral"))
+        off = RewardSettings()
+        self.assertEqual((off.stream_repetition_check, off.call_timeout_s, off.correctness_max_tokens,
+                          off.chunk_max_tokens, off.failed_call), (False, None, None, None, "zero"))
+        s, _ = SoOpenQ.parse_reward({"call_timeout_s": None, "chunk_max_tokens": None})
+        self.assertEqual((s.call_timeout_s, s.chunk_max_tokens), (None, None))
+        for bad in ({"stream_repetition_check": 1}, {"repetition_check_chars": 0}, {"repetition_check_chars": None},
+                    {"call_timeout_s": 0}, {"call_timeout_s": "600"}, {"correctness_max_tokens": 4096.5},
+                    {"chunk_max_tokens": -1}, {"chunk_max_tokens": True}, {"failed_call": "drop"}, {"failed_call": None}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                SoOpenQ.parse_reward(bad)
+
+    def test_configs_parse_with_everything_on(self):
+        """so_openq_points.yaml and its smoke config: judge.reward parses, the judge reply settings all on."""
+        yaml = __import__("pytest").importorskip("yaml")
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[3] / "configs/single_step"
+        for name in ("so_openq_points.yaml", "so_openq_points_smoke.yaml"):
+            with self.subTest(config=name):
+                cfg = yaml.safe_load((root / name).read_text())["judge"]["reward"]
+                cfg["length_penalty"]["end"] = 61440            # ${...max_generate_length}, resolved by render.py
+                s, _ = SoOpenQ.parse_reward(cfg)
+                self.assertEqual((s.stream_repetition_check, s.repetition_check_chars, s.call_timeout_s,
+                                  s.correctness_max_tokens, s.chunk_max_tokens, s.failed_call, s.no_retry_on_length),
+                                 (True, 300, 720.0, 4096, 10240, "neutral", True))
 
 
 class RewardTable(unittest.TestCase):
@@ -156,19 +185,14 @@ class EndToEnd(unittest.TestCase):
         reward, m, _ = rollout("boxed", RESPONSE, Scripted([STATED] * 3, [chunk]), MID)
         self.assertEqual((m["judge_n"], reward), (3.0, round(1 - 0.45 - 0.1, 6)))
 
-    def test_reasoning_failed(self):
-        """A failed chunk call on a correct answer: the 6+ bin (0.4), its own verdict and metric, the length term as
-        for a correct answer. A failed correctness call: failed_call_reward (0)."""
-        saved, SoOpenQ._config = SoOpenQ._config, (dataclasses.replace(SETTINGS, reasoning_failed_highest_bin=True), LENGTH)
-        try:
-            reward, m, lm = rollout("boxed", RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), MID)
-            self.assertEqual((reward, m["judge_reason_reasoning_failed"], m["judge_reason_failed_call"],
-                              m["judge_reason_ok"]), (0.3, 1.0, 0.0, 0.0))
-            self.assertEqual(lm["environment/so_openq_length_penalty"], 0.1)
-            reward, m, _ = rollout("boxed", RESPONSE, Scripted([STATED, "bad", "bad", "bad"]), 100)
-            self.assertEqual((reward, m["judge_reason_failed_call"]), (0.0, 1.0))
-        finally:
-            SoOpenQ._config = saved
+    def test_failed_chunk_call(self):
+        """A failed chunk call on a correct answer: failed_call_reward (0) and the length term of any rollout (applies_to
+        all), like a failed correctness call; no reasoning_failed verdict any more."""
+        reward, m, lm = rollout("boxed", RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), MID)
+        self.assertEqual((reward, m["judge_reason_failed_call"], m["judge_reason_ok"]), (-0.1, 1.0, 0.0))
+        self.assertNotIn("judge_reason_reasoning_failed", m)
+        reward, m, _ = rollout("boxed", RESPONSE, Scripted([STATED, "bad", "bad", "bad"]), 100)
+        self.assertEqual((reward, m["judge_reason_failed_call"]), (0.0, 1.0))
 
     def test_wrong_answer_pays_the_length_term(self):
         for tokens, want in ((100, 0.0), (4096, 0.0), (10000, -0.020592), (MID, -0.1), (61440, -0.2)):

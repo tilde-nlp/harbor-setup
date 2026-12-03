@@ -129,7 +129,9 @@ judge:                            # judge configs only (entrypoint skyrl_extensi
   startup_timeout_s: 1800         # staging + vLLM start of the judge servers
   # reward: {}                    optional, judge so_openq only (judges.py SoOpenQ): bins, reasoning_penalty,
   #   format_penalty, correctness_rule, failed_call_reward, length_penalty {max, start, end, applies_to: all |
-  #   correct (no default: "all" makes rewards negative, down to -max)}. Omitted keys keep
+  #   correct (no default: "all" makes rewards negative, down to -max)}, judge call handling (stream_repetition_check,
+  #   repetition_check_chars, call_timeout_s, correctness_max_tokens, chunk_max_tokens, failed_call: zero | neutral;
+  #   so_openq_reward/settings.py) and extractor switches. Omitted keys keep
   #   the so_openq_reward package defaults; the length penalty is off unless set. Example:
   #   configs/single_step/so_openq_points.yaml
   # save_rollouts: false            optional, judge so_openq only: every rollout and judge call to

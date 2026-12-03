@@ -24,6 +24,9 @@
 #
 # What to look at: environment/judge_reason_* (failed_call 0), judge_correct, judge_n, judge_calls, judge_seconds,
 # so_openq_length_ramp, so_openq_reward_final, and policy/* for step 1-2 (./check.sh run <run dir>).
+# Judge replies (judge.reward, as in so_openq_points.yaml): environment/judge_ended_{repetition,timeout,max_tokens}
+# (tries per rollout cancelled as garbage / at the 720 s limit / cut at the token cap), so_openq_failed_neutral
+# (rollouts given advantage 0 after a failed judge call). The rollout log has each try's "ended".
 # Data and judge model: as in so_openq_points.yaml (data/so_openq_points/train.parquet; Sparset/Thinklite-27B in this
 # clone's hf/, served with --reasoning-parser qwen3).
 #
@@ -86,7 +89,8 @@ judge:
   vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser qwen3"
   temperature: 0.6                        # the analysis' Thinklite settings (so_openq_reward JudgeSettings)
   extra_body: {top_p: 0.95, top_k: 20, reasoning_effort: medium}   # sent as given; nothing else is added
-  max_tokens: 16384                       # per call: the thinking plus the JSON
+  max_tokens: 16384                       # per call: the thinking plus the JSON. so_openq: only where judge.reward
+                                          # correctness_max_tokens / chunk_max_tokens are null
   max_chars: 100000                       # not used by so_openq (whole response, cut into 16,000-character chunks)
   timeout_s: 3600                         # per request
   startup_timeout_s: 1800
@@ -96,7 +100,8 @@ judge:
     reasoning_penalty: [0, 0.3, 0.45, 0.6]   # per bin, from 1       (package: 0, 0.2, 0.35, 0.5)
     format_penalty: 0.1                   # only the fallback format held the answer   (package default)
     correctness_rule: all                 # correct in all 3 correctness runs          (package default)
-    failed_call_reward: 0.0               # a judge call still invalid after 3 tries   (package default)
+    failed_call_reward: 0.0               # the env's reward when a judge call is still invalid after 3 tries (package default);
+                                          # failed_call neutral below replaces it in the trainer
     placeholder_no_answer: true           # answer X / "your answer here" / ...: no answer, no judge call   (package: false)
     near_miss_fallbacks: true             # "**Answer:** text", "(text)" / "[text]" as the last paragraph: fallback format  (package: false)
     dparen_final_close: true              # ((X)) with unbalanced parentheses inside, at the end of the response   (package: false)
@@ -104,8 +109,16 @@ judge:
     bold_at_end: false                    # true: the last bold span counts only if nothing but markup / punctuation follows (package: false)
     partial_credit: 0                     # wrong answer: this x stated / points of correctness run 1; 0 = off, < 0.1   (package: 0)
     chunks_after_first_correct: true      # chunk calls start once correctness run 1 says correct; cancelled if run 2/3 says not (package: false)
-    no_retry_on_length: true              # a judge reply cut at max_tokens is not retried: the call fails   (package: false)
-    reasoning_failed_highest_bin: true    # failed chunk call on a correct answer: the 6+ bin, not failed_call_reward (package: false)
+    no_retry_on_length: true              # a judge reply cut at max_tokens is not retried: the call fails, unless it is garbage (package: false)
+    stream_repetition_check: true         # stream judge replies; the precheck's repetition rule on reasoning and reply every
+                                          # repetition_check_chars: fires -> cancelled, garbage, always retried (3 tries) (package: false)
+    repetition_check_chars: 300           # (package: 300)
+    call_timeout_s: 720                   # per try of a judge call: cancelled, retried once, then the call fails  (package: null)
+                                          # a chunk call using all 10,240 tokens at ~17 tokens/s takes ~600 s: 720 leaves room
+    correctness_max_tokens: 4096          # output tokens of a correctness call (package: null = judge.max_tokens)
+    chunk_max_tokens: 10240               # output tokens of a chunk (reasoning) call  (package: null = judge.max_tokens)
+    failed_call: neutral                  # a sample whose judge call failed: the trainer gives it the mean reward of the
+                                          # other 7 of its group (advantage 0); all 8 failed: 0 for all. (or: zero) (package: zero)
     length_penalty:                       # L = generated tokens (off in the package)
       applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
       max: 0.2

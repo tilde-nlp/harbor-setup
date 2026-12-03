@@ -175,13 +175,14 @@ def one_step(step=1, swap=None):
 ROLLOUT_FIELDS = {"record", "id", "run_id", "job_id", "step", "phase", "uuid", "data_source", "index", "sample", "time",
                   "prompt", "response", "response_chars", "response_sha256", "precheck", "answer", "answer_format", "correct", "correct_runs",
                   "correctness", "chunks", "chunks_basis", "n", "n_measure", "bin", "penalties", "partial", "reward_env", "reason",
-                  "failed_calls", "judge_calls", "cancelled_calls", "judge_wall_seconds", "judge_seconds"}
+                  "failed_calls", "judge_calls", "cancelled_calls", "judge_wall_seconds", "judge_seconds", "ended"}
 CALL_FIELDS = {"reasoning", "reply", "error", "finish_reason", "server", "retries", "prompt_tokens", "completion_tokens",
-               "reasoning_tokens", "seconds", "earlier_tries"}
+               "reasoning_tokens", "seconds", "earlier_tries", "ended", "repetition"}
 TRY_FIELDS = {"attempt", "error", "reply", "reasoning", "finish_reason", "prompt_tokens", "completion_tokens",
-              "reasoning_tokens", "seconds", "server"}
+              "reasoning_tokens", "seconds", "server", "ended", "repetition"}
 TRAINER_FIELDS = {"record", "id", "run_id", "step", "index", "sample", "tokens", "stop_reason", "at_cap",
                   "max_generate_length", "reward_in", "ok", "ramp", "length_penalty", "overlong_penalty", "reward_final",
+                  "failed_call_neutral", "reward_before_neutral",
                   "response_sha256", "response_chars"}
 
 
@@ -272,6 +273,37 @@ def test_verify_catches_records_of_different_responses(run):
     assert not any("reward" in p for p in problems)                          # the rewards cannot tell
     crossed = [p for p in problems if "NOT the same response" in p]
     assert len(crossed) == 2 and summary["same_response"] == 2, problems
+
+
+def test_verify_checks_failed_call_neutral(run):
+    """A rollout whose judge call failed, its reward replaced by the trainer (failed_call neutral): verify recomputes
+    the group mean from the other rollouts' records, and the length term from reward_before_neutral."""
+    rollout_log.setup(SoOpenQ.settings_meta())
+    one_step()
+    path = rollout_log.step_path(run.logdir, 1)
+    recs = rollout_log.read(path)
+
+    def rewrite(value):
+        out = []
+        for r in recs:
+            r = dict(r)
+            if r["sample"] == 1:                     # the wrong answer, as if its correctness call had failed
+                if r["record"] == "rollout":
+                    r["reason"] = "failed_call"
+                else:
+                    others = [t["reward_final"] for t in recs if t["record"] == "trainer" and t["sample"] != 1]
+                    r.update(failed_call_neutral=True, reward_before_neutral=r["reward_final"],
+                             reward_final=value(others))
+            out.append(r)
+        os.remove(path)
+        for r in out:
+            rollout_log.write(1, r, run.logdir)
+        return so_openq_verify.verify(run.logdir)
+
+    problems, summary = rewrite(lambda others: sum(others) / len(others))
+    assert problems == [] and summary["neutral"] == 1, problems
+    problems, _ = rewrite(lambda others: 0.0)
+    assert any("failed_call neutral reward 0.0" in p for p in problems), problems
 
 
 def test_resume_appends(run, monkeypatch, tmp_path):

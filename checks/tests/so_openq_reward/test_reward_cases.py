@@ -275,16 +275,15 @@ class CallHandling(unittest.TestCase):
                   RewardSettings(no_retry_on_length=True))
         self.assertEqual((out["reason"], len(out["judge_log"][0]["tries"])), ("ok", 3))
 
-    def test_reasoning_failed_gets_the_highest_bin(self):
-        s = RewardSettings(reasoning_failed_highest_bin=True)
-        out = run(ROW, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), s)
-        self.assertEqual((out["reward"], out["reason"], out["failed_calls"]), (0.5, "reasoning_failed", ["chunk_0"]))
-        out = run({**ROW, "answer_format": "bold"}, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3), s)   # fallback
-        self.assertEqual((out["reward"], out["reason"]), (0.4, "reasoning_failed"))
-        out = run(ROW, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3))                                     # off
+    def test_failed_chunk_call_is_a_failed_call(self):
+        """A failed chunk call on a correct answer is a failed call like any other (the reasoning_failed rule, the
+        highest bin's value, is gone): failed_call_reward, reason failed_call."""
+        out = run(ROW, RESPONSE, Scripted([STATED] * 3, ["bad"] * 3))
+        self.assertEqual((out["reward"], out["reason"], out["failed_calls"]), (0.0, "failed_call", ["chunk_0"]))
+        out = run(ROW, RESPONSE, Scripted([STATED, "bad", "bad", "bad"]))
         self.assertEqual((out["reward"], out["reason"]), (0.0, "failed_call"))
-        out = run(ROW, RESPONSE, Scripted([STATED, "bad", "bad", "bad"]), s)       # a correctness call: failed_call
-        self.assertEqual((out["reward"], out["reason"]), (0.0, "failed_call"))
+        with self.assertRaises(TypeError):
+            RewardSettings(reasoning_failed_highest_bin=True)
 
 
 class EndToEnd(unittest.TestCase):

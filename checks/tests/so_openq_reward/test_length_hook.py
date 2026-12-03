@@ -146,5 +146,90 @@ class Hook(unittest.TestCase):
         self.assertEqual((r["response_sha256"], r["response_chars"]), (None, None))   # no tokenizer: no hash, no error
 
 
+def grpo_advantages(rewards, uids, eps=1e-6):
+    """SkyRL's compute_grpo_outcome_advantage (ppo_utils.py, grpo_norm_by_std): (r - group mean) / (group std + eps),
+    std with Bessel's correction (torch.std)."""
+    import statistics
+    groups = {}
+    for r, u in zip(rewards, uids):
+        groups.setdefault(u, []).append(r)
+    return [(r - statistics.fmean(groups[u])) / (statistics.stdev(groups[u]) + eps) for r, u in zip(rewards, uids)]
+
+
+class FailedNeutral(unittest.TestCase):
+    """judge.reward.failed_call neutral: a rollout whose judge call failed gets the mean final reward of the other
+    rollouts of its group, so its GRPO advantage is 0; when all of the group failed, all get 0."""
+
+    def setUp(self):
+        settings = SoOpenQ.parse_reward({"failed_call": "neutral"})[0]
+        self.saved, SoOpenQ._config = SoOpenQ._config, (settings, LENGTH)
+
+    def tearDown(self):
+        SoOpenQ._config = self.saved
+
+    def output(self, env_rewards, verdicts, tokens):
+        return {"rewards": list(env_rewards), "response_ids": [[7] * n for n in tokens], "env_metrics": verdicts,
+                "stop_reasons": ["stop"] * len(env_rewards), "trajectory_ids": None}
+
+    def test_one_of_eight_failed(self):
+        env = [1.0, 0.7, 0.0, 0.0, 0.55, 1.0, 0.0, 0.4]
+        verdicts = [OK, OK, WRONG, WRONG, OK, OK, FAILED, OK]
+        tokens = [4096, 10000, 20000, 61440, 5000, 4096, 30000, 8000]
+        uids = ["p"] * 8
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["JUDGE_ROLLOUTS_DIR"], os.environ["RUN_DIR"] = d, "/x/20261202-000000-so_openq_points"
+            try:
+                trainer = Trainer()
+                trainer.postprocess_generator_output(self.output(env, verdicts, tokens), uids)
+                recs = rollout_log.load(d, 3)
+            finally:
+                del os.environ["JUDGE_ROLLOUTS_DIR"], os.environ["RUN_DIR"]
+        got = trainer.rewards_for_advantage
+        after_length = [t["reward"] for t in SoOpenQ.length_terms(env, tokens, verdicts, LENGTH)]
+        others = [r for i, r in enumerate(after_length) if i != 6]
+        self.assertEqual(got[:6] + got[7:], others)                          # the 7 others: unchanged
+        self.assertAlmostEqual(got[6], sum(others) / 7, places=12)           # the failed one: their mean
+        adv = grpo_advantages(got, uids)
+        self.assertAlmostEqual(adv[6], 0.0, places=9)
+        self.assertNotAlmostEqual(grpo_advantages(after_length, uids)[6], 0.0, places=3)   # zero: it would not be 0
+        m = trainer.all_metrics
+        self.assertEqual((m["environment/so_openq_failed_neutral"], m["environment/so_openq_failed_groups_all"]), (1.0, 0.0))
+        r = recs[6]
+        self.assertEqual((r["failed_call_neutral"], r["reward_in"], r["reward_before_neutral"], r["ok"]),
+                         (True, 0.0, after_length[6], False))
+        self.assertAlmostEqual(r["reward_final"], sum(others) / 7, places=12)
+        self.assertEqual((recs[0]["failed_call_neutral"], recs[0]["reward_before_neutral"]), (False, None))
+
+    def test_all_eight_failed(self):
+        """Different lengths (applies_to all) would give them different rewards and advantages: all get 0."""
+        tokens = [4096, 8000, 12000, 20000, 30000, 40000, 50000, 61440]
+        trainer = Trainer()
+        out = self.output([0.0] * 8, [FAILED] * 8, tokens)
+        out["rewards"] += [1.0, 0.0]                                       # another group, nothing failed
+        out["response_ids"] += [[7] * 4096, [7] * 61440]
+        out["env_metrics"] += [OK, WRONG]
+        uids = ["a"] * 8 + ["b"] * 2
+        trainer.postprocess_generator_output(out, uids)
+        got = trainer.rewards_for_advantage
+        self.assertEqual(got, [0.0] * 8 + [1.0, -0.2])
+        self.assertTrue(all(a == 0.0 for a in grpo_advantages(got, uids)[:8]))
+        self.assertEqual((trainer.all_metrics["environment/so_openq_failed_neutral"],
+                          trainer.all_metrics["environment/so_openq_failed_groups_all"]), (8.0, 1.0))
+
+    def test_groups_from_trajectory_ids_without_uids(self):
+        out = self.output([1.0, 0.0, 0.0, 1.0], [OK, FAILED, FAILED, OK], [4096] * 4)
+        out["trajectory_ids"] = [SimpleNamespace(instance_id=i // 2, repetition_id=i % 2) for i in range(4)]
+        trainer = Trainer()
+        trainer.postprocess_generator_output(out, [])
+        self.assertEqual(trainer.rewards_for_advantage, [1.0, 1.0, 1.0, 1.0])
+
+    def test_zero_keeps_the_env_reward(self):
+        SoOpenQ._config = (SoOpenQ.parse_reward({"failed_call": "zero"})[0], LENGTH)
+        trainer = Trainer()
+        trainer.postprocess_generator_output(self.output([1.0, 0.0], [OK, FAILED], [4096, 61440]), ["p", "p"])
+        self.assertEqual(trainer.rewards_for_advantage, [1.0, -0.2])
+        self.assertNotIn("environment/so_openq_failed_neutral", trainer.all_metrics)
+
+
 if __name__ == "__main__":
     unittest.main()
