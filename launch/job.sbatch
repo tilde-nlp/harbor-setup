@@ -280,6 +280,17 @@ print(socket.inet_ntoa(fcntl.ioctl(s.fileno(), 0x8915, struct.pack("256s", b"hsn
       --served-model-name "$JUDGE_SERVED_NAME" --tensor-parallel-size "$JUDGE_TP" \
       --host 0.0.0.0 --port $(( JUDGE_PORT + i )) $JUDGE_VLLM_ARGS > "$RUN_DIR/judge/$node-vllm-$i.log" 2>&1 &
     pids+=($!)
+    # Stagger: servers started together race on ROCm SMI's shared-memory mutex (/dev/shm/rocm_smi_renderD*) while
+    # vLLM imports, and some segfault ("init_mutex ... unlock timed lock", run 20261202-212612). Start the next one
+    # once this one has printed its args (past the import), it has died (the health loop reports that), or 120 s.
+    if (( i + 1 < n )); then
+      local waited=0
+      until grep -q "non-default args" "$RUN_DIR/judge/$node-vllm-$i.log" 2>/dev/null \
+          || ! kill -0 "${pids[i]}" 2>/dev/null || (( waited >= 120 )); do
+        sleep 2; waited=$(( waited + 2 ))
+      done
+      echo "[$node] judge server $i: waited ${waited}s before starting the next"
+    fi
   done
 
   healthy() { python -c 'import sys, urllib.request; urllib.request.urlopen(sys.argv[1], timeout=5)' "$1" 2>/dev/null; }
