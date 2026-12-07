@@ -6,9 +6,13 @@ Standard library only; run from the repo root.
     python tools/so_openq_show.py <rollouts dir> [--step N] [--index K | --id ID | --uuid UUID] [--full]
 
     <rollouts dir>  <paths.runs>/rollouts/<project_name>, or <run dir>/rollouts
-    --step          the step file (default: the first step)
-    --index         the K-th rollout record of that step (default 0); --id / --uuid pick one instead
+    --step          the training step (default: the first step; with --id: the step in the id)
+    --index         the K-th rollout trained at that step (default 0), in the order of the rollout records (sync: the
+                    file's order); after them come the rollouts handed to the generator at that step but not trained
+                    there (eval rollouts; fully-async: trained at a later step, or never). --id / --uuid pick one
+                    instead
     --full          whole texts (prompt, response, reasoning, replies); default: cut to --width characters
+Prints the training step, gen_step (the step its generation was scheduled at) and the staleness step - gen_step.
 """
 import argparse
 import json
@@ -26,27 +30,40 @@ def cut(text, width):
     return text if width is None or len(text) <= width else "{} [... {} more characters]".format(text[:width], len(text) - width)
 
 
-def pick(d, step, index=0, rid=None, uuid=None):
-    """-> (rollout record, trainer record or None) of one rollout."""
-    records = rollout_log.load(d, step)
-    joined = rollout_log.join(records)
-    rollouts = [j for j in joined.values() if j["rollout"]]
+def pick(d, step=None, index=0, rid=None, uuid=None):
+    """-> (rollout record, trainer record or None) of one rollout. step: the training step (rollout_log.trained);
+    without one, the batch step in rid (the file its rollout record is in), else the first step."""
+    if step is None:
+        parts = (rid or "").rsplit(":", 3)
+        step = int(parts[1]) if len(parts) == 4 and parts[1].isdigit() else (rollout_log.steps(d) or [None])[0]
+        if step is None:
+            raise SystemExit("no step files in " + d)
+    entries = [j for j in rollout_log.trained(d, step) if j["rollout"]]
     if rid:
-        rollouts = [j for j in rollouts if j["rollout"]["id"] == rid]
+        entries = [j for j in entries if j["rollout"]["id"] == rid]
     elif uuid:
-        rollouts = [j for j in rollouts if j["rollout"]["uuid"] == uuid]
+        entries = [j for j in entries if j["rollout"]["uuid"] == uuid]
     else:
-        rollouts = rollouts[index:index + 1]
-    if not rollouts:
-        raise SystemExit("no such rollout in step {} ({} rollout records)".format(step, sum(1 for j in joined.values() if j["rollout"])))
-    return rollouts[0]["rollout"], rollouts[0]["trainer"]
+        entries = entries[index:index + 1]
+    if not entries:
+        raise SystemExit("no such rollout at step {} ({} rollout records)".format(
+            step, sum(1 for j in rollout_log.trained(d, step) if j["rollout"])))
+    r, t = entries[0]["rollout"], entries[0]["trainer"]
+    if t is None and r.get("phase") in (None, "train"):     # handed to the generator here, trained later (or never)
+        t = rollout_log.find_trainer(d, r["id"], rollout_log.batch_step(r))
+    return r, t
 
 
 def show(r, t, width=600, out=sys.stdout):
     p = lambda *a: print(*a, file=out)
     p("=" * 100)
-    p("id {}   step {} ({})   uuid {}   dataset index {}   sample {}   run {}   job {}".format(
-        r["id"], r["step"], r.get("phase"), r["uuid"], r["index"], r["sample"], r["run_id"], r.get("job_id")))
+    if t:
+        steps = "step {} (gen_step {}, staleness {}; batch step {})".format(
+            t["step"], rollout_log.gen_step(t), t["step"] - rollout_log.gen_step(t), rollout_log.batch_step(r))
+    else:
+        steps = "batch step {} ({}, not trained)".format(rollout_log.batch_step(r), r.get("phase"))
+    p("id {}   {}   uuid {}   dataset index {}   sample {}   run {}   job {}".format(
+        r["id"], steps, r["uuid"], r["index"], r["sample"], r["run_id"], r.get("job_id")))
     p("-- prompt")
     for m in r["prompt"]:
         p("[{}] {}".format(m["role"], cut(m["content"], width)))
@@ -83,7 +100,8 @@ def show(r, t, width=600, out=sys.stdout):
         p("           same response as judged: {} (decoded {} chars, judged {})".format(
             "yes" if t.get("response_sha256") == r.get("response_sha256") else "NO", t.get("response_chars"), r["response_chars"]))
     else:
-        p("-- trainer  no record (eval rollout, or the step did not finish)")
+        p("-- trainer  no record (eval rollout, or never trained: the step did not finish, or a fully-async run ended "
+          "while it was generating)")
 
 
 def main():
@@ -96,10 +114,7 @@ def main():
     a.add_argument("--full", action="store_true")
     a.add_argument("--width", type=int, default=600)
     args = a.parse_args()
-    step = args.step if args.step is not None else (rollout_log.steps(args.dir) or [None])[0]
-    if step is None:
-        raise SystemExit("no step files in " + args.dir)
-    show(*pick(args.dir, step, args.index, args.id, args.uuid), width=None if args.full else args.width)
+    show(*pick(args.dir, args.step, args.index, args.id, args.uuid), width=None if args.full else args.width)
 
 
 if __name__ == "__main__":

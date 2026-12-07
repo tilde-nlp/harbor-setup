@@ -16,9 +16,14 @@ the GRPO advantage is computed from):
        group failed: all 0 (judges.SoOpenQ.failed_neutral). Metrics so_openq_failed_neutral (rollouts replaced),
        so_openq_failed_groups_all (groups where every rollout failed).
     4. the rollout log's trainer records (rollout_log.py), one per so_openq rollout: reward_in (the env's),
-       reward_before_neutral and reward_final.
-RolloutMetaMixin: gives every env its rollout's step, sample index and dataset index (extras["rollout_meta"]), so the
-env's log record and the trainer's carry the same id.
+       reward_before_neutral and reward_final; step (the training step), gen_step and the id the env used (below).
+RolloutMetaMixin: gives every env its rollout's batch step, phase, sample index and dataset index
+(extras["rollout_meta"]), and returns the rollout log id of each rollout with the generator output
+(generator_output["rollout_log"]: {"id", "batch_step"} per rollout), so the trainer's record carries the env's id
+whichever step it is trained at. The batch metadata travels with each generate call's own env_extras, not on the
+generator: the fully-async trainer's workers call generate concurrently, one prompt group each, at different steps.
+set_gen_steps (JudgeAsyncTrainer): adds each group's gen_step (SkyRL's global_step_when_scheduled) to those entries.
+Sync trainer: gen_step = batch_step = step.
 
 What SkyRLGymGenerator hands the trainer (checked against /opt/SkyRL, test_skyrl_classes.py runs it): "rewards" is one
 per-token list per rollout (0 everywhere but the token where the env's reward sits) unless a custom chat template is set
@@ -119,15 +124,21 @@ class JudgePostprocessMixin:
         self.all_metrics.update(metrics)
 
         if rollout_log.enabled():
-            step = self.global_step
+            step = self.global_step              # the training step that uses these rollouts
             stops = generator_output.get("stop_reasons") or [None] * len(rewards)
+            log_ids = generator_output.get("rollout_log")
+            if not log_ids or len(log_ids) != len(rewards):
+                log_ids = [None] * len(rewards)  # no RolloutMetaMixin output: generated at this step (sync)
             for i, ((index, sample), t) in enumerate(zip(trajectory_keys(generator_output, uids), terms)):
                 if t is None:
                     continue   # not a so_openq rollout
                 text = decoded(getattr(self, "tokenizer", None), generator_output["response_ids"][i])
+                m = log_ids[i] or {}
                 rollout_log.write(step, {
-                    "record": "trainer", "id": rollout_log.rollout_id(step, index, sample), "run_id": rollout_log.run_id(),
-                    "step": step, "index": index, "sample": sample,
+                    "record": "trainer", "id": m.get("id") or rollout_log.rollout_id(step, index, sample),
+                    "run_id": rollout_log.run_id(),
+                    "step": step, "gen_step": m.get("gen_step", step), "batch_step": m.get("batch_step", step),
+                    "index": index, "sample": sample,
                     "tokens": n_tokens[i], "stop_reason": stops[i], "at_cap": stops[i] == "length",
                     "max_generate_length": max_length,
                     "reward_in": rewards_in[i], "ok": t["ok"], "ramp": t["ramp"], "length_penalty": t["penalty"],
@@ -142,20 +153,42 @@ class JudgePostprocessMixin:
         return super().postprocess_generator_output(generator_output, uids, *args, **kwargs)
 
 
-class RolloutMetaMixin:
-    """Generator mixin: extras["rollout_meta"] = {step, phase, index, sample} for every env (a copy of the extras:
-    SkyRL shares one extras dict between a prompt's samples)."""
+def set_gen_steps(groups, dropped_groups=None):
+    """Fully-async trainer, before its convert_generation_group_mini_batch_to_training_input: the gen_step of every
+    rollout, its group's global_step_when_scheduled (the step SkyRL's staleness is measured from), into the group's
+    generator_output["rollout_log"] entries, which postprocess_generator_output reads."""
+    for g in list(groups) + list(dropped_groups or []):
+        for m in g.generator_output.get("rollout_log") or []:
+            if m is not None:
+                m["gen_step"] = g.global_step_when_scheduled
 
-    async def generate(self, input_batch, *args, **kwargs):
-        self._rollout_batch_meta = input_batch.get("batch_metadata")
-        return await super().generate(input_batch, *args, **kwargs)
+
+class RolloutMetaMixin:
+    """Generator mixin: extras["rollout_meta"] = {step, phase, index, sample} for every env (step: the batch metadata's
+    global_step), and generator_output["rollout_log"] = [{"id", "batch_step"}] per rollout. Every generate call
+    carries its own batch metadata in its own copies of the env_extras: calls may run concurrently (fully-async
+    workers), so nothing of a call is kept on the generator."""
+
+    async def generate(self, input_batch, disable_tqdm=False, **kwargs):
+        bm = input_batch.get("batch_metadata")
+        phase = getattr(bm, "training_phase", None)
+        batch = {"step": getattr(bm, "global_step", None), "phase": getattr(phase, "value", phase)}
+        if input_batch.get("env_extras") is not None:
+            input_batch = {**input_batch, "env_extras": [{**(e or {}), "rollout_meta": dict(batch)}
+                                                         for e in input_batch["env_extras"]]}
+        out = await super().generate(input_batch, disable_tqdm=disable_tqdm, **kwargs)
+        tids = (out or {}).get("trajectory_ids") or input_batch.get("trajectory_ids")
+        if tids and len(tids) == len(out.get("response_ids") or []):
+            out["rollout_log"] = [{"id": rollout_log.rollout_id(batch["step"], t.instance_id, t.repetition_id)
+                                   if batch["step"] is not None and t.instance_id is not None else None,
+                                   "batch_step": batch["step"]} for t in tids]
+        return out
 
     def _setup_env_extras(self, env_class, env_extras, sampling_params, trajectory_id):
         env_extras = super()._setup_env_extras(env_class, env_extras, sampling_params, trajectory_id)
-        bm = getattr(self, "_rollout_batch_meta", None)
-        phase = getattr(bm, "training_phase", None)
+        batch = env_extras.get("rollout_meta") or {}     # this call's, from generate
         return {**env_extras, "rollout_meta": {
-            "step": getattr(bm, "global_step", None),
-            "phase": getattr(phase, "value", phase),
+            "step": batch.get("step"),
+            "phase": batch.get("phase"),
             "index": getattr(trajectory_id, "instance_id", None),
             "sample": getattr(trajectory_id, "repetition_id", None)}}

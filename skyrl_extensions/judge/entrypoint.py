@@ -51,7 +51,7 @@ from skyrl.train.utils import validate_cfg
 from skyrl.train.utils.utils import initialize_ray
 
 from skyrl_extensions.judge import rollout_log
-from skyrl_extensions.judge.postprocess import JudgePostprocessMixin, RolloutMetaMixin
+from skyrl_extensions.judge.postprocess import JudgePostprocessMixin, RolloutMetaMixin, set_gen_steps
 
 
 @dataclass
@@ -139,6 +139,12 @@ class JudgeAsyncTrainer(JudgePostprocessMixin, SpillPolicyWorkerMixin, FullyAsyn
         self._saved_step[what] = step
         return result
 
+    def convert_generation_group_mini_batch_to_training_input(self, groups, dropped_groups=None):
+        # rollout log: each rollout's gen_step (its group's global_step_when_scheduled) for the trainer records that
+        # postprocess_generator_output writes in here (postprocess.set_gen_steps)
+        set_gen_steps(groups, dropped_groups)
+        return super().convert_generation_group_mini_batch_to_training_input(groups, dropped_groups)
+
 
 class JudgeExp(BasePPOExp):
     def get_generator(self, cfg, tokenizer, inference_engine_client):
@@ -180,7 +186,8 @@ def skyrl_entrypoint(cfg):
                                      "extra_body": client.extra_body},
                            "max_generate_length": cfg.generator.sampling_params.max_generate_length,
                            "n_samples_per_prompt": cfg.generator.n_samples_per_prompt,
-                           "train_batch_size": cfg.trainer.train_batch_size})
+                           "train_batch_size": cfg.trainer.train_batch_size,
+                           "fully_async": bool(cfg.trainer.fully_async.enabled)})
     register(id="judge", entry_point="skyrl_extensions.judge.env:JudgeEnv")
     JudgeExp(cfg).run()
 

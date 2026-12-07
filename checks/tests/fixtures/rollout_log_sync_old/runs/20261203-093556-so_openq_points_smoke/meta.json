@@ -1,0 +1,48 @@
+{
+  "run_id": "20261203-093556-so_openq_points_smoke",
+  "started": "2026-12-03T09:43:09",
+  "reward": {
+    "bins": [
+      [
+        0,
+        0,
+        1.0
+      ],
+      [
+        1,
+        2,
+        0.7
+      ],
+      [
+        3,
+        5,
+        0.55
+      ],
+      [
+        6,
+        null,
+        0.4
+      ]
+    ],
+    "format_penalty": 0.1,
+    "correctness_runs": 3,
+    "correctness_rule": "all",
+    "stop_correctness_early": true,
+    "failed_call_reward": 0.0,
+    "chunk_chars": 16000,
+    "window_chars": null,
+    "check_chunks_when_wrong": false,
+    "attempts": 3,
+    "precheck_unit_chars": 10,
+    "precheck_min_repeat_chars": 200,
+    "length_penalty": {
+      "maximum": 0.2,
+      "start": 512,
+      "end": 8192,
+      "applies_to": "all"
+    }
+  },
+  "max_generate_length": 8192,
+  "n_samples_per_prompt": 8,
+  "train_batch_size": 16
+}

@@ -4,24 +4,41 @@ use it too). On with judge.save_rollouts: true (render.py sets JUDGE_ROLLOUTS_DI
 
 Where: <paths.runs>/rollouts/<project_name>/, the same directory for every submission of the run, so a resumed run
 (a new run dir) continues the same files; each run dir links to it as <run dir>/rollouts. Per submission,
-runs/<run_id>/ holds config.yaml, skyrl_args, git.txt (the commit), git.diff and meta.json (the reward settings).
+runs/<run_id>/ holds config.yaml, skyrl_args, git.txt (the commit), git.diff and meta.json (the reward settings;
+fully_async: whether the trainer was SkyRL's fully-async one).
 
-    step_000001.jsonl.gz    one per training step, JSON lines, two kinds of record joined by "id":
+    step_000001.jsonl.gz    JSON lines, two kinds of record joined by "id":
         "record": "rollout"   written by the env as each rollout finishes: ids, prompt, full response, precheck, answer
                               and format, every correctness and chunk call (reasoning text, raw reply, parsed result,
-                              tries, tokens, seconds), n, the reasoning and format penalties, the env's reward
-        "record": "trainer"   written by the trainer once the step's rollouts are in: generated token count, stop reason
-                              (at the cap or not), the reward that came in, the length ramp and penalty, the DAPO
-                              overlong term, the final reward (the one the advantage is computed from), and
-                              response_sha256 / response_chars of tokenizer.decode(response_ids, skip_special_tokens=True)
-                              (SkyRL guarantees that this is the text env.step got): equal to the rollout record's
-                              response_sha256 when both records belong to the same response (tools/so_openq_verify.py)
-    id = <run_id>:<step>:<dataset index>:<sample>. A step that is run again after a resume appends records with
-    another run_id: nothing is overwritten.
+                              tries, tokens, seconds), n, the reasoning and format penalties, the env's reward.
+                              batch_step: the global_step in the batch metadata the generator got. It names the file
+                              the record is in (step_<batch_step>) and is part of the id.
+        "record": "trainer"   written by the trainer when it trains on the rollout: step (the training step that used
+                              it), gen_step, batch_step, generated token count, stop reason (at the cap or not), the
+                              reward that came in, the length ramp and penalty, the DAPO overlong term, the final reward
+                              (the one the advantage is computed from), and response_sha256 / response_chars of
+                              tokenizer.decode(response_ids, skip_special_tokens=True) (SkyRL guarantees that this is
+                              the text env.step got): equal to the rollout record's response_sha256 when both records
+                              belong to the same response (tools/so_openq_verify.py). It is in step_<step>.
+    id = <run_id>:<batch_step>:<dataset index>:<sample>. The generator hands every env its id and returns the same ids
+    with its output (postprocess.RolloutMetaMixin), so the trainer writes the id the env used. A step that is run again
+    after a resume appends records with another run_id: nothing is overwritten.
+
+    The steps. Sync trainer: batch_step = gen_step = step, and both records of a rollout are in the same file.
+    Fully-async trainer (trainer.fully_async.enabled): a group is generated while earlier steps train and is trained
+    at a later step. batch_step is taken when the worker takes the prompt, gen_step after it got its staleness slot
+    (SkyRL's global_step_when_scheduled: step - gen_step is the staleness SkyRL logs as async/staleness_*), so
+    batch_step <= gen_step <= step. The rollout record is then in an earlier file than the trainer record: tools
+    read the log with joined() (every rollout, streaming) or trained() (the rollouts of one training step). Groups
+    still generating when the run ended have rollout records and no trainer record ("never trained").
+
+    Logs written before gen_step existed (sync only): the rollout record has "step" instead of "batch_step", the
+    trainer record no gen_step / batch_step; the readers take step for both (sync: they are equal).
 
 Each record is its own gzip member, appended under one lock and closed at once: the file is valid gzip after every
-record, many env threads can write, and a crash loses at most the record being written. gzip.open reads the
-concatenation. A failed write prints a warning and is counted (failures()); it never stops training.
+record, many env threads (and the trainer, in the same process) can write, and a crash loses at most the record being
+written. read() reads member by member and skips a damaged one (a crash in the middle of a write, then a resumed run
+appending after it). A failed write prints a warning and is counted (failures()); it never stops training.
 """
 import gzip
 import hashlib
@@ -32,6 +49,7 @@ import sys
 import threading
 import time
 import uuid
+import zlib
 
 _lock = threading.Lock()
 _failures = 0
@@ -124,7 +142,8 @@ def setup(meta, d=None):
 
 
 def ids(extras):
-    """(id, step, phase, index, sample) of an env's rollout, from extras["rollout_meta"] (postprocess.RolloutMetaMixin)."""
+    """(id, batch_step, phase, index, sample) of an env's rollout, from extras["rollout_meta"] (postprocess.
+    RolloutMetaMixin; its "step" is the batch metadata's global_step)."""
     m = (extras or {}).get("rollout_meta") or {}
     step, index, sample = m.get("step"), m.get("index"), m.get("sample")
     rid = rollout_id(step, index, sample) if step is not None and index is not None else "{}:?:{}".format(run_id(), uuid.uuid4().hex)
@@ -132,8 +151,8 @@ def ids(extras):
 
 
 def write_rollout(extras, prompt, response, judge_record, seconds):
-    """The env's record of one rollout. judge_record: a callable -> the judge's part (judges.SoOpenQ.record), called
-    here so that an error in it is a warning, like a failed write. Never raises."""
+    """The env's record of one rollout, into step_<batch_step>. judge_record: a callable -> the judge's part
+    (judges.SoOpenQ.record), called here so that an error in it is a warning, like a failed write. Never raises."""
     try:
         rid, step, phase, index, sample = ids(extras)
         info = (extras or {}).get("extra_info") or {}
@@ -142,7 +161,7 @@ def write_rollout(extras, prompt, response, judge_record, seconds):
         _warn("rollout record", e)
         return False
     record = {"record": "rollout", "id": rid, "run_id": run_id(), "job_id": os.environ.get("SLURM_JOB_ID"),
-              "step": step, "phase": phase, "uuid": info.get("uuid"), "data_source": (extras or {}).get("data_source"),
+              "batch_step": step, "phase": phase, "uuid": info.get("uuid"), "data_source": (extras or {}).get("data_source"),
               "index": index, "sample": sample, "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
               "prompt": prompt, "response": response, "response_chars": len(response),
               "response_sha256": text_sha256(response),
@@ -151,25 +170,49 @@ def write_rollout(extras, prompt, response, judge_record, seconds):
 
 
 # ---------------------------------------------------------------- reading
+_MAGIC = b"\x1f\x8b\x08"
+
+
 def read(path):
-    """Records of one file. A truncated last record (crash while writing) is reported and skipped."""
+    """Records of one file, member by member. A damaged member (a crash while writing it: truncated, or followed by
+    the members a resumed run appended) is reported and skipped; reading goes on at the next member."""
     out = []
     try:
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            for line in f:
-                if line.strip():
-                    out.append(json.loads(line))
-    except (EOFError, gzip.BadGzipFile, json.JSONDecodeError) as e:
-        print("{}: stopped after {} records: {}: {}".format(path, len(out), type(e).__name__, e), file=sys.stderr)
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return out
+    view, pos, skipped = memoryview(data), 0, []
+    while pos < len(data):
+        d, parts, end = zlib.decompressobj(wbits=31), [], pos     # one gzip member, fed in pieces: no copy of the rest
+        try:
+            while not d.eof and end < len(data):
+                piece = view[end:end + 65536]
+                end += len(piece)
+                parts.append(d.decompress(piece))
+            if not d.eof:
+                raise EOFError("truncated")
+            text = b"".join(parts).decode("utf-8")
+            out.extend(json.loads(line) for line in text.split("\n") if line.strip())   # not splitlines: \u2028
+            pos = end - len(d.unused_data)
+        except (zlib.error, EOFError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            nxt = data.find(_MAGIC, pos + 1)
+            skipped.append("byte {}: {}: {}".format(pos, type(e).__name__, e))
+            pos = len(data) if nxt < 0 else nxt
+    if skipped:
+        print("{}: skipped {} damaged gzip member(s) ({} records read): {}".format(
+            path, len(skipped), len(out), "; ".join(skipped[:3])), file=sys.stderr)
     return out
 
 
 def steps(d):
+    """The step numbers of the files in d, sorted."""
     return sorted(int(n[5:11]) for n in os.listdir(d) if n.startswith("step_") and n[5:11].isdigit())
 
 
 def load(d, step=None):
-    """All records of a step (or of every step)."""
+    """All records of a step's file (or of every file), as written: rollout records by batch_step, trainer records by
+    training step. trained() / joined() pair them."""
     return [r for s in ([step] if step is not None else steps(d)) for r in read(step_path(d, s))]
 
 
@@ -179,6 +222,73 @@ def join(records):
     for r in records:
         out.setdefault(r["id"], {"rollout": None, "trainer": None})[r["record"]] = r
     return out
+
+
+def batch_step(r):
+    """The step of the file a record's rollout record is in: batch_step (logs before it: step, = the training step)."""
+    return r["batch_step"] if "batch_step" in r else r.get("step")
+
+
+def gen_step(t):
+    """A trainer record's gen_step (logs before it: sync, = step)."""
+    return t["gen_step"] if t.get("gen_step") is not None else t["step"]
+
+
+def trained(d, step):
+    """The rollouts of one training step: [{"rollout": record or None, "trainer": record}] for its trainer records,
+    each rollout record from its batch_step's file, in the order of the rollout records (batch step, then file
+    order; sync: the file's order); then the rollout records of step_<step> that no trainer record of this step claims
+    ({"trainer": None}: eval rollouts, groups trained at a later step or never), in file order."""
+    here = read(step_path(d, step))
+    trainers = {t["id"]: t for t in here if t.get("record") == "trainer" and t.get("step", step) == step}
+    rollouts, where = {}, {}
+    for i, r in enumerate(r for r in here if r.get("record") == "rollout"):
+        rollouts[r["id"]], where[r["id"]] = r, (step, i)
+    wanted = set(trainers) - set(rollouts)
+    for s in sorted({batch_step(trainers[k]) for k in wanted} - {step, None}):
+        for i, r in enumerate(r for r in read(step_path(d, s)) if r.get("record") == "rollout"):
+            if r["id"] in wanted:
+                rollouts[r["id"]], where[r["id"]] = r, (s, i)
+    paired = sorted((k for k in trainers if k in rollouts and k in where), key=lambda k: where[k])
+    return ([{"rollout": rollouts[k], "trainer": trainers[k]} for k in paired]
+            + [{"rollout": None, "trainer": t} for k, t in trainers.items() if k not in rollouts]
+            + [{"rollout": r, "trainer": None} for r in here if r.get("record") == "rollout" and r["id"] not in trainers])
+
+
+def find_trainer(d, rid, after):
+    """The trainer record with id rid in step_<after> or a later file, or None (reads files until it is found)."""
+    for s in steps(d):
+        if after is not None and s < after:
+            continue
+        for t in read(step_path(d, s)):
+            if t.get("record") == "trainer" and t["id"] == rid:
+                return t
+    return None
+
+
+def joined(d):
+    """
+    Every rollout of the log, one file at a time in step order: yields {"rollout": record or None, "trainer": record
+    or None}. A trainer record is paired with its rollout record when the trainer record is read (the rollout record
+    is in the same or an earlier file: batch_step <= step); rollout records of another phase (eval) come at once
+    with trainer None; rollout records that no trainer record claimed come at the end (never trained, or a lost
+    record). Memory: the rollouts waiting for their training step, not the whole log.
+    """
+    pending = {}
+    for s in steps(d):
+        recs = read(step_path(d, s))
+        for r in recs:
+            if r.get("record") != "rollout":
+                continue
+            if r.get("phase") not in (None, "train"):
+                yield {"rollout": r, "trainer": None}
+            else:
+                pending[r["id"]] = r
+        for t in recs:
+            if t.get("record") == "trainer":
+                yield {"rollout": pending.pop(t["id"], None), "trainer": t}
+    for r in pending.values():
+        yield {"rollout": r, "trainer": None}
 
 
 def meta(d, rid):

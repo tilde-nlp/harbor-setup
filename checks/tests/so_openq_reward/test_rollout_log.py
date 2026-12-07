@@ -172,7 +172,7 @@ def one_step(step=1, swap=None):
     return rewards
 
 
-ROLLOUT_FIELDS = {"record", "id", "run_id", "job_id", "step", "phase", "uuid", "data_source", "index", "sample", "time",
+ROLLOUT_FIELDS = {"record", "id", "run_id", "job_id", "batch_step", "phase", "uuid", "data_source", "index", "sample", "time",
                   "prompt", "response", "response_chars", "response_sha256", "precheck", "answer", "answer_format", "correct", "correct_runs",
                   "correctness", "chunks", "chunks_basis", "n", "n_measure", "bin", "penalties", "partial", "reward_env", "reason",
                   "failed_calls", "judge_calls", "cancelled_calls", "judge_wall_seconds", "judge_seconds", "ended"}
@@ -180,7 +180,7 @@ CALL_FIELDS = {"reasoning", "reply", "error", "finish_reason", "server", "retrie
                "reasoning_tokens", "seconds", "earlier_tries", "ended", "repetition"}
 TRY_FIELDS = {"attempt", "error", "reply", "reasoning", "finish_reason", "prompt_tokens", "completion_tokens",
               "reasoning_tokens", "seconds", "server", "ended", "repetition"}
-TRAINER_FIELDS = {"record", "id", "run_id", "step", "index", "sample", "tokens", "stop_reason", "at_cap",
+TRAINER_FIELDS = {"record", "id", "run_id", "step", "gen_step", "batch_step", "index", "sample", "tokens", "stop_reason", "at_cap",
                   "max_generate_length", "reward_in", "ok", "ramp", "length_penalty", "overlong_penalty", "reward_final",
                   "failed_call_neutral", "reward_before_neutral",
                   "response_sha256", "response_chars"}
@@ -196,7 +196,8 @@ def test_every_field_is_saved(run):
         r, t = by_sample[sample]["rollout"], by_sample[sample]["trainer"]
         assert set(r) == ROLLOUT_FIELDS and set(t) == TRAINER_FIELDS, (set(r) ^ ROLLOUT_FIELDS, set(t) ^ TRAINER_FIELDS)
         assert r["id"] == t["id"] == "20261202-120000-so_openq_points_smoke:1:0:{}".format(sample)
-        assert (r["step"], r["uuid"], r["index"], r["sample"], r["job_id"], r["phase"]) == (1, "row-uuid-1", "0", sample, "777", "train")
+        assert (r["batch_step"], r["uuid"], r["index"], r["sample"], r["job_id"], r["phase"]) == (1, "row-uuid-1", "0", sample, "777", "train")
+        assert (t["step"], t["gen_step"], t["batch_step"]) == (1, 1, 1)          # sync: all the same
         assert r["prompt"] == [{"role": "user", "content": PROMPT}] and r["response"] == response   # not cut
         assert r["reason"] == reason and r["reward_env"] == rewards[sample] == t["reward_in"]
         assert t["tokens"] == TOKENS[sample] and t["at_cap"] == (TOKENS[sample] >= 61440)
