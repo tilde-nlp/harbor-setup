@@ -27,6 +27,11 @@ SkyRL's generator: CPython refuses it ("object layout differs", because Generato
 whose __slots__ = () puts the two classes on different base chains). checks/tests/so_openq_reward/test_skyrl_classes.py
 builds both classes against the real SkyRL and runs one generate + postprocess_generator_output.
 
+Fully-async training (trainer.fully_async.enabled; configs/single_step/so_openq_points_async.yaml): get_trainer
+returns JudgeAsyncTrainer, the same postprocessing and SpillPolicyWorker on SkyRL's FullyAsyncRayPPOTrainer
+(generation workers and trainer run concurrently). Its one change to SkyRL's loop: the end-of-run save is the sync
+trainer's (see JudgeAsyncTrainer). Off (the default): JudgeTrainer, SkyRL's RayPPOTrainer, as before.
+
 Run (inside the container, under ray; ./submit.sh does this):
     python -m skyrl_extensions.judge.entrypoint <skyrl overrides>
 """
@@ -39,6 +44,7 @@ import ray
 from skyrl.backends.skyrl_train.inference_servers.utils import resolve_policy_model_name
 from skyrl.train.config import AlgorithmConfig, make_config
 from skyrl.train.entrypoints.main_base import BasePPOExp
+from skyrl.train.fully_async_trainer import FullyAsyncRayPPOTrainer
 from skyrl.train.generators.skyrl_gym_generator import SkyRLGymGenerator
 from skyrl.train.trainer import RayPPOTrainer
 from skyrl.train.utils import validate_cfg
@@ -62,10 +68,7 @@ class RolloutMetaGenerator(RolloutMetaMixin, SkyRLGymGenerator):
     pass
 
 
-class JudgeTrainer(JudgePostprocessMixin, RayPPOTrainer):
-    # postprocess_generator_output: postprocess.JudgePostprocessMixin (so_openq length term, DAPO overlong term,
-    # rollout log trainer records), then RayPPOTrainer's.
-
+class SpillPolicyWorkerMixin:
     def build_models(self, PolicyWorker, CriticWorker, RefWorker):
         # With a reference on the policy GPUs (use_kl_loss, layout.ref_nodes 0) the workers offload to host RAM,
         # and SkyRL then binds each worker's memory strictly to one NUMA node: rank 0 cannot gather the model
@@ -75,6 +78,66 @@ class JudgeTrainer(JudgePostprocessMixin, RayPPOTrainer):
             from skyrl_extensions.pregenerated.entrypoint import SpillPolicyWorker
             PolicyWorker = SpillPolicyWorker
         return super().build_models(PolicyWorker, CriticWorker, RefWorker)
+
+
+class JudgeTrainer(JudgePostprocessMixin, SpillPolicyWorkerMixin, RayPPOTrainer):
+    # postprocess_generator_output: postprocess.JudgePostprocessMixin (so_openq length term, DAPO overlong term,
+    # rollout log trainer records), then RayPPOTrainer's. build_models: SpillPolicyWorkerMixin.
+    pass
+
+
+class JudgeAsyncTrainer(JudgePostprocessMixin, SpillPolicyWorkerMixin, FullyAsyncRayPPOTrainer):
+    """
+    JudgeTrainer on SkyRL's fully-async trainer (trainer.fully_async.enabled), plus the sync trainer's end-of-run save.
+
+    SkyRL's async loop ends every step with global_step += 1 (fully_async_trainer.py:648), and after the loop it
+    saves the checkpoint and the HF export again unconditionally (:718-726), so they land in global_step_<last+1>:
+    a duplicate of the last step's weights (~120 GB export). The sync trainer instead steps back to the last
+    trained step and saves only what that step has not saved yet (trainer.py:575-590). Here: a save while
+    global_step is not the step just trained (_run_training records it) is that end-of-run save; it is written
+    under the last trained step, or skipped if that step already has it. Checkpoint and export are tracked
+    separately. The checkpoint goes through FullyAsyncRayPPOTrainer.save_checkpoints, so fully_async_state.pt is in
+    it. Saves during the loop (ckpt_interval, hf_save_interval, epoch end) run at the trained step and are unchanged.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._trained_step = None     # global_step of the last _run_training
+        self._saved_step = {}         # "checkpoint" / "hf export" -> the last global_step it was saved under
+
+    async def _run_training(self, training_input):
+        status = await super()._run_training(training_input)
+        self._trained_step = self.global_step
+        return status
+
+    def save_checkpoints(self):
+        folder = self._save_at_trained_step("checkpoint", super().save_checkpoints)
+        # SkyRL returns the checkpoint folder; when skipped, it is the one that already has the checkpoint
+        return folder or os.path.join(self.cfg.trainer.ckpt_path, "global_step_{}".format(self._trained_step))
+
+    def save_models(self):
+        self._save_at_trained_step("hf export", super().save_models)
+
+    def _save_at_trained_step(self, what, save):
+        step = self._trained_step
+        if step is None or step == self.global_step:
+            # during the loop: SkyRL's save of the step just trained (or nothing trained yet: SkyRL's own choice)
+            result = save()
+            self._saved_step[what] = self.global_step
+            return result
+        if self._saved_step.get(what) == step:
+            print("JudgeAsyncTrainer: end-of-run {} skipped: global_step_{} already has it".format(what, step), flush=True)
+            return None
+        # the end-of-run save: under the last trained step. The generation workers are stopped by now (SkyRL
+        # cancels them before leaving the loop), so nothing else reads global_step while it is stepped back.
+        print("JudgeAsyncTrainer: end-of-run {} under global_step_{} (not {})".format(what, step, self.global_step), flush=True)
+        current, self.global_step = self.global_step, step
+        try:
+            result = save()
+        finally:
+            self.global_step = current
+        self._saved_step[what] = step
+        return result
 
 
 class JudgeExp(BasePPOExp):
@@ -92,7 +155,9 @@ class JudgeExp(BasePPOExp):
         )
 
     def get_trainer(self, cfg, tracker, tokenizer, train_dataset, eval_dataset, inference_engine_client, generator, colocate_pg):
-        return JudgeTrainer(
+        # As SkyRL's examples/train/fully_async/main_fully_async.py, but picked by the config: one entrypoint.
+        trainer_cls = JudgeAsyncTrainer if cfg.trainer.fully_async.enabled else JudgeTrainer
+        return trainer_cls(
             cfg=cfg, tracker=tracker, tokenizer=tokenizer, train_dataset=train_dataset,
             eval_dataset=eval_dataset, inference_engine_client=inference_engine_client,
             generator=generator, colocate_pg=colocate_pg,
