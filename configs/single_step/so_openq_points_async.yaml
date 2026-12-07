@@ -40,8 +40,11 @@
 #
 # Rollout log (judge.save_rollouts): previous_runs/rollouts/so_openq_points_async/; step = the training step that
 # used the group, gen_step = the step its generation started (step - gen_step: mostly 0 or 1).
-#   python tools/so_openq_show.py previous_runs/rollouts/so_openq_points_async --step 1    one rollout, all its calls
+#   python tools/so_openq_show.py previous_runs/rollouts/so_openq_points_async --step 1    one rollout of training
+#                   step 1, all its calls (--index K: the K-th; --id / --uuid: one rollout)
 #   python tools/so_openq_verify.py previous_runs/rollouts/so_openq_points_async           check a finished run
+#                   (--steps 1-6: training steps only). Groups still generating at the end are reported as never
+#                   trained, not as problems
 #
 #   ./submit.sh [--dry-run] configs/single_step/so_openq_points_async.yaml [key.path=value ...]
 #   (--dry-run on LUMI: locally there is no model dir; smoke run first: so_openq_points_async_smoke.yaml)
@@ -219,8 +222,8 @@ skyrl:
     eval_batch_size: 4                    # [SkyRL default: 1024]
     eval_before_train: false              # [SkyRL default: true]
     eval_interval: -1                     # [SkyRL default: 5]
-    ckpt_interval: 10                     # [SkyRL default: 10] full FSDP checkpoint every 10 steps (~2.5 h): a resume
-                                          # loses at most 10 steps. Hundreds of GB each, one kept: disk does not grow
+    ckpt_interval: 10                     # [SkyRL default: 10] full FSDP checkpoint every 10 steps (sync run: ~2.5 h): a
+                                          # resume loses at most 10 steps. Hundreds of GB each, one kept: disk does not grow
     max_ckpts_to_keep: 1                  # [SkyRL default: -1]
     hf_save_interval: 10                  # [SkyRL default: -1] HF export at 10, 20, ..., 80 and the end (88): 9 exports,
                                           # fp32, 120 GB each, all kept: ~1.1 TB (was 4 = ~0.5 TB). bf16 copies for
