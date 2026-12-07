@@ -339,8 +339,53 @@ def check(c):
              "judge.save_rollouts: only with entrypoint.module={} (the so_openq rollout log)".format(JUDGE_ENTRYPOINT))
     else:
         need(not judged, "environment.env_class=judge needs a judge: section (configs/REFERENCE.yaml)")
+    if t("fully_async.enabled", False):
+        check_fully_async(c, need)
     if errors:
         raise ConfigError("config checks failed:\n  " + "\n  ".join(errors))
+
+
+# SkyRL defaults of the keys check_fully_async reads, at the pinned SkyRL commit 59d4daed
+# (skyrl/train/config/config.py); render.py does not import SkyRL, so an absent key means this value.
+ASYNC_DEFAULTS = {
+    "trainer.train_batch_size": 1024,                                 # TrainerConfig
+    "trainer.policy_mini_batch_size": 256,                            # TrainerConfig
+    "trainer.fully_async.num_parallel_generation_workers": 768,       # FullyAsyncConfig
+    "trainer.fully_async.max_staleness_steps": 4,                     # FullyAsyncConfig
+    "trainer.algorithm.policy_loss_type": "regular",                  # AlgorithmConfig
+    "trainer.algorithm.cispo.cispo_anchor": "old",                    # CISPOConfig
+    "trainer.algorithm.dynamic_sampling.type": None,                  # DynamicSamplingConfig
+    "trainer.placement.colocate_all": True,                           # PlacementConfig
+    "generator.batched": False,                                       # GeneratorConfig
+}
+ASYNC_LOSSES = ("rollout_is", "dppo")   # plus cispo with cispo.cispo_anchor=rollout (ppo_utils.py LOSSES_WITH_OLD_LOGPROBS)
+
+
+def check_fully_async(c, need):
+    """trainer.fully_async.enabled: the asserts of SkyRL's FullyAsyncRayPPOTrainer.__init__
+    (skyrl/train/fully_async_trainer.py:353-404 at 59d4daed), which otherwise fire after the job started."""
+    s = lambda k: lookup(c, "skyrl." + k, ASYNC_DEFAULTS[k])  # noqa: E731
+    train_bs, mini_bs = s("trainer.train_batch_size"), s("trainer.policy_mini_batch_size")
+    workers = s("trainer.fully_async.num_parallel_generation_workers")
+    stale = s("trainer.fully_async.max_staleness_steps")
+    loss, anchor = s("trainer.algorithm.policy_loss_type"), s("trainer.algorithm.cispo.cispo_anchor")
+    ds = s("trainer.algorithm.dynamic_sampling.type")
+    need(train_bs == mini_bs, "fully_async: train_batch_size={} must equal policy_mini_batch_size={}".format(train_bs, mini_bs))
+    need(mini_bs <= workers <= mini_bs * (stale + 1),
+         "fully_async: num_parallel_generation_workers={} must be within policy_mini_batch_size={} .. "
+         "policy_mini_batch_size x (max_staleness_steps={} + 1) = {} (absent keys: SkyRL defaults, workers 768, "
+         "staleness 4)".format(workers, mini_bs, stale, mini_bs * (stale + 1)))
+    need(loss in ASYNC_LOSSES or (loss == "cispo" and anchor == "rollout"),
+         "fully_async: algorithm.policy_loss_type={}{} recomputes old log-probs; use rollout_is, dppo, or cispo with "
+         "algorithm.cispo.cispo_anchor=rollout".format(loss, " (cispo_anchor={})".format(anchor) if loss == "cispo" else ""))
+    if isinstance(ds, str) and ds.lower() in ("none", "null", "~"):
+        need(False, "fully_async: algorithm.dynamic_sampling.type is the string '{}', not YAML null: write "
+                    "type: null (unquoted)".format(ds))
+    else:
+        need(ds is None, "fully_async: algorithm.dynamic_sampling.type={} is not supported: set it to null".format(ds))
+    need(not s("trainer.placement.colocate_all"),
+         "fully_async: placement.colocate_all must be false (SkyRL default: true)")
+    need(not s("generator.batched"), "fully_async: generator.batched must be false")
 
 
 def judge_names():
