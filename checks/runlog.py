@@ -1,9 +1,10 @@
 """
 Checks on a run's Slurm log: is the run trustworthy, from step 1 on?
 
-SkyRL prints one metrics dict per step ('policy/grad_norm': '0.1356', ...). parse() turns the log
-into a list of {metric: value} per step; the checks read that list. Works on a finished or a
-running job (run it after step 1 to catch a broken run early).
+SkyRL prints one metrics dict per step ('policy/grad_norm': '0.1356', ...); the fully-async trainer
+prints a second one after it with the step's timing/*. parse() turns the log into a list of
+{metric: value} per step (both dicts of a step in one entry); the checks read that list. Works on a
+finished or a running job (run it after step 1 to catch a broken run early).
 """
 import glob
 import math
@@ -30,7 +31,8 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _ERROR = re.compile(r"\| ERROR +\||FATAL|out of memory|OutOfMemory|HIP error|NCCL WARN|Training failed|RayTaskError|"
                     r"CANCELLED|DUE TO TIME LIMIT|^\d+: (Traceback|[A-Za-z_.]+Error:)")
 _NOT_ERROR = re.compile(r"<\|tool_output|could not parse the tool call")   # tracebacks quoted inside example rollouts
-_PROGRESS = re.compile(r"Training Batches Processed: +\d+%\|[^|]*\| *(\d+)/(\d+)")
+_PROGRESS = re.compile(r"(?:Training Batches Processed|Training Step Progress): +\d+%\|[^|]*\| *(\d+)/(\d+)")  # sync | async
+_HEADER = re.compile(r"\| INFO +\| [\w.]+:log:\d+ - Step (\d+): *$")   # the console logger's "Step N:" before each dict
 
 
 def find_log(path):
@@ -45,11 +47,19 @@ def find_log(path):
 def parse(log_path):
     """-> (steps, errors, progress): steps = [{metric: float}], errors = [log lines], progress = (done, total) or None"""
     steps, cur, errors, progress = [], {}, [], None
+    later = None  # a later dict of the step just finished (async trainer: its timings), added to it once complete
     with open(log_path, errors="replace") as f:
         for raw in f:
             line = _ANSI.sub("", raw)
             m = _METRIC.search(line)
+            if m and later is not None and m.group(1) != STEP:
+                later[m.group(1)] = float(m.group(2))
+                if line.rstrip().endswith("}"):
+                    steps[-1].update(later)
+                    later = None
+                continue
             if m:
+                later = None
                 cur[m.group(1)] = float(m.group(2))
                 if m.group(1) == STEP:
                     steps.append(cur)
@@ -58,6 +68,9 @@ def parse(log_path):
             p = _PROGRESS.search(line)
             if p:
                 progress = (int(p.group(1)), int(p.group(2)))
+            h = _HEADER.search(line)
+            if h:
+                later = {} if steps and int(h.group(1)) == int(steps[-1][STEP]) else None
             if _ERROR.search(line) and not _NOT_ERROR.search(line):
                 errors.append(line.strip()[:200])
     return steps, errors, progress

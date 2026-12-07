@@ -16,6 +16,10 @@ Writes two files (default: <run dir>/metrics.csv for one run, ./metrics.csv for 
     metrics.runs.csv   one row per run: job id, nodes, layout, step count, wall time, and the resolved
                        config.yaml flattened to cfg/<key.path> columns. Join on `run`.
 
+The sync trainer logs one console block per step ("Step N:" + a dict). The fully-async trainer logs two, the
+metrics and then the step's timing/* (it has timing/wait_for_generation_buffer instead of timing/generate),
+often with other log lines between them; both go into the same row.
+
 Where the numbers come from. SkyRL's console logger prints every metric rounded to 4 decimals (the learning
 rate 3e-6 shows as 0.0000). The same values are also logged at full precision in ordinary log lines of the
 step; those are used wherever they exist, the rounded value otherwise. --rounded keeps the console values.
@@ -109,6 +113,13 @@ def parse_out(path, rounded=False):
                 if m:
                     row[m.group(1)] = number(m.group(2))
                     if line.rstrip().endswith("}"):
+                        if step in rows and "trainer/global_step" not in row:
+                            # a second block of a step already read: the fully-async trainer logs the step's
+                            # timing/* (and ray/*, vllm/*) after its metrics. Same row; the full-precision
+                            # values seen so far belong to the next step's metrics block.
+                            rows[step].update(row)
+                            block = None
+                            continue
                         if not rounded:
                             merge_precise(row, pending)
                         else:
