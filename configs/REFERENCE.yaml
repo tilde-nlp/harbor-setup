@@ -325,6 +325,34 @@ skyrl:
         token_mask_is_threshold_low: null       # icepop: drop single tokens with a ratio outside [low, high]
         token_mask_is_threshold_high: null      # instead of down-weighting them (e.g. 0.5 / 2.0)
 
+    # ---------------------------------------------------------------------------- fully async
+    fully_async:
+      # docs.skyrl.ai/docs/tutorials/fully_async; skyrl/train/fully_async_trainer.py. Example:
+      # configs/single_step/so_openq_points_async.yaml (judge entrypoint only: get_trainer picks the trainer)
+      enabled: false
+      # true: FullyAsyncRayPPOTrainer. Generation workers run all the time; the trainer steps as soon as
+      # policy_mini_batch_size groups are ready and syncs weights without waiting for groups in flight, so a
+      # group can be sampled by older weights than the ones that train on it. RULES (checked at submit,
+      # launch/render.py check_fully_async): train_batch_size == policy_mini_batch_size; workers within the
+      # range below; algorithm.policy_loss_type rollout_is, dppo, or cispo with cispo.cispo_anchor=rollout
+      # (losses that recompute old log-probs are refused); algorithm.dynamic_sampling.type null (YAML null,
+      # not the string none); placement.colocate_all false; generator.batched false.
+      # Metrics: async/staleness_*, async/gen_buffer_qsize_at_wait_start, timing/wait_for_generation_buffer
+      # (no timing/generate). Every checkpoint also holds fully_async_state.pt. Any exception in one
+      # generation worker kills the job (os._exit(1))
+      max_staleness_steps: 4
+      # a group scheduled at step i is trained at step j <= i + this. 0 = synchronous (no overlap). Not a
+      # hard limit: a very slow group is still trained on, with a warning (async/staleness_violation_count)
+      num_parallel_generation_workers: 768
+      # prompt groups generated at once (each x n_samples_per_prompt). Must be within policy_mini_batch_size ..
+      # policy_mini_batch_size * (max_staleness_steps + 1); more = more throughput and more staleness
+      sample_full_batch: false
+      # needs algorithm.zero_variance_filter=true: drop zero-variance groups and keep pulling until the
+      # mini batch is full (async DAPO filter); the step count per epoch becomes an upper bound
+      clear_kv_cache_on_weight_sync: false
+      # false: a rollout in flight during a weight sync continues with the new weights on the KV cache
+      # computed by the old ones (no recomputation). true: clear it, recompute
+
     # ---------------------------------------------------------------------------- batches
     epochs: 1                     # passes over the dataset
     max_training_steps: null      # stop after N steps regardless of epochs (smoke tests)

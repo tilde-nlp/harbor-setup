@@ -1,0 +1,250 @@
+# so_openq POINTS, FULLY ASYNC: the so_openq_points.yaml training (same 5,686 prompts, reward, judge, lr 3e-6, KL
+# in the loss, 88 steps of 64 x 8) with SkyRL's fully-async trainer (trainer.fully_async.enabled below;
+# skyrl_extensions/judge/entrypoint.py get_trainer picks it). 64 generation workers each generate one prompt group
+# (8 rollouts) at a time, all the time; the trainer takes a step as soon as 64 groups are ready and then syncs the
+# weights to vLLM without waiting for the groups in flight. So a group can be sampled by weights up to one step older
+# than the ones that train on it (max_staleness_steps 1). In the sync run a step waits for the slowest of 512
+# rollouts (median step 839 s, of which 763 s generation, ~80 s training).
+# Reward, judge and data: exactly as in so_openq_points.yaml (its header explains them); only the keys below differ.
+# Knob values and why: notes/pipelines/so-openq-points-async/KNOBS.md.
+#
+# Different from so_openq_points.yaml:
+#   async           trainer.fully_async: enabled, max_staleness_steps 1, num_parallel_generation_workers 64,
+#                   clear_kv_cache_on_weight_sync false (written out). launch/render.py check_fully_async enforces
+#                   SkyRL's rules at submit: batch == mini-batch; batch <= workers <= batch x (staleness + 1) = 64..128;
+#                   loss rollout_is / dppo / cispo(rollout anchor); dynamic_sampling null; colocate_all and
+#                   generator.batched false.
+#   loss            policy_loss_type rollout_is (was regular: the async trainer refuses it). ratio = p_trainer /
+#                   p_vLLM-at-sampling; a token with a ratio outside (1 - 0.2, 1 + 0.2) gets zero gradient
+#                   (eps_clip_low/high, SkyRL default, written out): the trust region against stale rollouts.
+#                   No sequence masking (off_policy_correction.sequence_mask_metric null, written out).
+#                   The second difference besides async itself: no control run separates the two.
+#   names           project so_openq_points_async: its own checkpoint, export and rollout-log dirs.
+#   end-of-run save as in the sync run: last checkpoint and export under global_step_88, no global_step_89.
+#
+# Readouts (slurm log; tools/collect_metrics.py -> <run>/metrics.csv; ./check.sh run <run dir>):
+#   async/staleness_mean/max/min/ratio/violation_count   healthy: mean 0..1, max mostly 1. Broken: violation_count
+#                   > 0 on most steps (rollouts slower than a training step allows); all 0 (nothing overlaps)
+#   policy/loss_metrics/clip_ratio          tokens with zero gradient: a few % at step 1, no steep rise; tens of % =
+#                   band too tight for the vLLM/trainer gap or the policy moves too fast
+#   policy/minibatch_rollout_logprobs_abs_diff_mean   ~0.015 as in the sync runs, a bit higher with stale groups;
+#                   several times higher = stale weights or a logprob bug (policy/rollout_train_logprobs_* is not
+#                   logged with this loss)
+#   timing/step, timing/wait_for_generation_buffer (replaces timing/generate)   step well under the sync 839 s, the
+#                   wait most of it; wait ~760 s = no speed-up; wait ~0 = training is the limit
+#   async/gen_buffer_qsize_at_wait_start    small; always near 128 = training is the bottleneck
+#   reward/avg_raw_reward, environment/so_openq_reward_final, environment/judge_reason_*   step 1 at the sync
+#                   run's level, then rising; judge_reason_failed_call high = judge overloaded
+#   <ckpt_path>/global_step_N/fully_async_state.pt   the async trainer's state, in every checkpoint
+#   notebooks/metrics.ipynb loads async runs (staleness, buffer wait).
+#
+# Rollout log (judge.save_rollouts): previous_runs/rollouts/so_openq_points_async/; step = the training step that
+# used the group, gen_step = the step its generation started (step - gen_step: mostly 0 or 1).
+#   python tools/so_openq_show.py previous_runs/rollouts/so_openq_points_async --step 1    one rollout, all its calls
+#   python tools/so_openq_verify.py previous_runs/rollouts/so_openq_points_async           check a finished run
+#
+#   ./submit.sh [--dry-run] configs/single_step/so_openq_points_async.yaml [key.path=value ...]
+#   (--dry-run on LUMI: locally there is no model dir; smoke run first: so_openq_points_async_smoke.yaml)
+#
+# Self-contained. Meaning of every key and SkyRL's defaults: configs/REFERENCE.yaml.
+# SkyRL keys not listed keep the default; [SkyRL default: X] marks a value changed from it.
+
+slurm:
+  account: project_465003062
+  partition: standard-g
+  time: "40:00:00"
+  job_name: skyrl-${derived.config_name}
+  cpus_per_task: 56
+  extra:
+    - "--exclude=nid[005018-005021]"        # notes/BUGS.md: hang in the first forward pass
+    - "--export=ALL,HANG_TIMEOUT_MIN=60"    # launch/job.sbatch watchdog: a generation to the cap is ~39 min of silence
+
+paths:
+  root: ${derived.repo_dir}               # this clone, populated by setup.sh
+  sandbox: ${paths.root}/multitorch_sandbox.sif
+  binds: [/var/spool/slurmd, /scratch/project_465003062, /scratch/project_465002038]
+  hf_home: ${paths.root}/hf
+  data: ${paths.root}/data
+  logs: ${paths.root}/logs
+  ckpts: ${paths.root}/ckpts
+  exports: ${paths.root}/exports
+  runs: ${paths.root}/previous_runs
+
+model:
+  path: ${paths.root}/tildeopen
+  max_model_len_cap: 65536
+
+layout:
+  gpus_per_node: 8
+  policy_nodes: 4                         # 32 GCDs, DP = 32 / sp = 8
+  inference_nodes: 2                      # 4 engines
+  ref_nodes: 0                            # 0: ref on the policy GPUs; > 0: own nodes (placement follows)
+  tp: 4
+  sp: 4
+  ray_port: 6379
+
+entrypoint:
+  module: skyrl_extensions.judge.entrypoint   # main_base + the "judge" env (skyrl_extensions/judge/)
+  cwd: null
+
+judge:
+  name: so_openq                          # skyrl_extensions/judge/judges.py SoOpenQ: the so_openq_reward package
+  nodes: 2                                # judge nodes, added to the allocation, outside Ray: 4 servers each
+  base_url: null                          # or the URL(s) of servers that already run, with nodes: 0
+  model:
+    path: Sparset/Thinklite-27B           # hub id in model.hf_home, or a dir. Served as Thinklite-27B (the request's model)
+    hf_home: ${paths.hf_home}             # this clone's hf/: on LUMI .../containers/skyrl-training/hf/hub/models--Sparset--Thinklite-27B
+  tp: 2                                   # 8 / tp = 4 servers per judge node; 27B in bf16 is ~54 GB
+  port: 8100
+  # --reasoning-parser qwen3: as Thinklite-27B was served in the analysis (vLLM v0.24.0 on daugava). The thinking comes
+  # back apart from the JSON verdict (message.reasoning_content), which the rollout log stores as each call's reasoning.
+  vllm_args: "--max-model-len 65536 --gpu-memory-utilization 0.9 --reasoning-parser qwen3"
+  temperature: 0.6                        # the analysis' Thinklite settings (so_openq_reward JudgeSettings)
+  extra_body: {top_p: 0.95, top_k: 20, reasoning_effort: medium}   # sent as given; nothing else is added
+  max_tokens: 16384                       # per call: the thinking plus the JSON. so_openq: only where judge.reward
+                                          # correctness_max_tokens / chunk_max_tokens are null
+  max_chars: 100000                       # not used by so_openq (whole response, cut into 16,000-character chunks)
+  timeout_s: 3600                         # per request
+  startup_timeout_s: 1800
+  save_rollouts: true                     # every rollout and judge call: <paths.runs>/rollouts/<project_name>/ (rollout_log.py)
+  reward:                                 # so_openq reward settings (judges.py SoOpenQ); omitted = package default
+    bins: [0, 1, 3, 6]                    # lowest n of each bin: 0 | 1-2 | 3-5 | 6+   (package default)
+    reasoning_penalty: [0, 0.3, 0.45, 0.6]   # per bin, from 1       (package: 0, 0.2, 0.35, 0.5)
+    format_penalty: 0.1                   # only the fallback format held the answer   (package default)
+    correctness_rule: all                 # correct in all 3 correctness runs          (package default)
+    failed_call_reward: 0.0               # the env's reward when a judge call is still invalid after 3 tries (package default);
+                                          # failed_call neutral below replaces it in the trainer
+    placeholder_no_answer: true           # answer X / "your answer here" / ...: no answer, no judge call   (package: false)
+    near_miss_fallbacks: true             # "**Answer:** text", "(text)" / "[text]" as the last paragraph: fallback format  (package: false)
+    dparen_final_close: true              # ((X)) with unbalanced parentheses inside, at the end of the response   (package: false)
+    answer_is_sq_any_case: true           # "answer is [X]" in any case for Answer is [X]                 (package: false)
+    bold_at_end: false                    # true: the last bold span counts only if nothing but markup / punctuation follows (package: false)
+    partial_credit: 0                     # wrong answer: this x stated / points of correctness run 1; 0 = off, < 0.1   (package: 0)
+    chunks_after_first_correct: true      # chunk calls start once correctness run 1 says correct; cancelled if run 2/3 says not (package: false)
+    no_retry_on_length: true              # a judge reply cut at max_tokens is not retried: the call fails, unless it is garbage (package: false)
+    stream_repetition_check: true         # stream judge replies; the precheck's repetition rule on reasoning and reply every
+                                          # repetition_check_chars: fires -> cancelled, garbage, always retried (3 tries) (package: false)
+    repetition_check_chars: 300           # (package: 300)
+    call_timeout_s: 720                   # per try of a judge call: cancelled, retried once, then the call fails  (package: null)
+                                          # a chunk call using all 10,240 tokens at ~17 tokens/s takes ~600 s: 720 leaves room
+    correctness_max_tokens: 4096          # output tokens of a correctness call (package: null = judge.max_tokens)
+    chunk_max_tokens: 10240               # output tokens of a chunk (reasoning) call  (package: null = judge.max_tokens)
+    failed_call: neutral                  # a sample whose judge call failed: the trainer gives it the mean reward of the
+                                          # other 7 of its group (advantage 0); all 8 failed: 0 for all. (or: zero) (package: zero)
+    length_penalty:                       # L = generated tokens (off in the package)
+      applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
+      max: 0.2
+      start: 4096                         # L <= 4,096: no penalty
+      end: ${skyrl.generator.sampling_params.max_generate_length}   # 61,440: the full 0.2
+
+env: {}
+
+skyrl:
+  data:
+    train_data: ["${paths.data}/so_openq_points/train.parquet"]
+    # no val_data: with eval_interval -1 SkyRL does not load one
+
+  environment:
+    env_class: judge                      # [SkyRL default: gsm8k] for rows without env_class; ours all have one
+    skyrl_gym:
+      max_env_workers: 128                # [SkyRL default: 32] rollouts judged at once; 1 call each in flight (chunks: 1 per chunk)
+
+  trainer:
+    strategy: fsdp
+    logprobs_chunk_size: 512              # [SkyRL default: 1024]
+    placement:
+      colocate_all: false                 # [SkyRL default: true] vLLM on its own nodes; the async trainer requires false
+      colocate_policy_ref: ${derived.ref_colocated}   # = true here (layout.ref_nodes == 0): ref shares the policy GPUs
+      policy_num_nodes: ${layout.policy_nodes}
+      policy_num_gpus_per_node: ${layout.gpus_per_node}
+      ref_num_nodes: ${derived.ref_placement_nodes}
+      ref_num_gpus_per_node: ${layout.gpus_per_node}
+      critic_num_nodes: ${layout.policy_nodes}
+      critic_num_gpus_per_node: ${layout.gpus_per_node}
+    policy:
+      model:
+        path: ${derived.model}
+      sequence_parallel_size: ${layout.sp}
+      fsdp_config:
+        fsdp_size: ${derived.policy_gpus}
+      optimizer_config:
+        lr: 3.0e-6                        # [SkyRL default: 1.0e-6] the update has to survive the bf16 cast
+        num_warmup_steps: 3               # [SkyRL default: 0] linear from 0, then constant
+    ref:
+      sequence_parallel_size: ${layout.sp}
+    algorithm:
+      advantage_estimator: grpo
+      grpo_norm_by_std: true              # SkyRL default, written out: same as the 3e-6 run (so_openq_online_lr3e-6
+                                          # does not set it: true). advantage = (r - group mean) / (group std + 1e-6)
+      loss_reduction: token_mean
+      use_kl_loss: true                   # loss + kl_loss_coef x KL(policy || ref); creates the ref worker
+      kl_loss_coef: 0.001                 # SkyRL default
+      kl_estimator_type: k3               # SkyRL default
+      use_kl_in_reward: false             # SkyRL default; as in so_openq_online_lr3e-6: KL only in the loss
+      max_seq_len: ${derived.max_model_len}
+      policy_loss_type: rollout_is        # [SkyRL default: regular] ASYNC (so_openq_points: regular, which the async
+                                          # trainer refuses): grad = ratio x advantage x grad log p, ratio =
+                                          # p_trainer / p_vLLM-at-sampling (stop-gradient weight), zero outside the band
+      eps_clip_low: 0.2                   # SkyRL default, written out: band (1 - 0.2, 1 + 0.2); a token outside it gets
+      eps_clip_high: 0.2                  # zero gradient (hard zero, not a clamp): the trust region against stale
+                                          # rollouts. Fraction: policy/loss_metrics/clip_ratio
+      dynamic_sampling:
+        type: null                        # SkyRL default, written out: YAML null (unquoted); the string "none" is not
+                                          # None and the async trainer stops (render.py rejects it)
+      off_policy_correction:
+        sequence_mask_metric: null        # SkyRL default, written out: no rollout dropped for its ratio. SkyRL's async
+                                          # example uses geometric (0.99-1.01), tighter than our vLLM-vs-trainer
+                                          # log-prob noise (0.015-0.025 nats/token)
+    fully_async:                          # ASYNC (so_openq_points: absent = sync trainer)
+      enabled: true                       # [SkyRL default: false] entrypoint get_trainer -> JudgeAsyncTrainer
+                                          # (FullyAsyncRayPPOTrainer): generation and training run at the same time
+      max_staleness_steps: 1              # [SkyRL default: 4] a group may be sampled by weights up to 1 step older than
+                                          # the ones that train on it. Not a hard limit: a very slow group is still
+                                          # trained on (async/staleness_violation_count, a warning)
+      num_parallel_generation_workers: 64 # [SkyRL default: 768] prompt groups generated at once (x 8 rollouts);
+                                          # within batch .. batch x (max_staleness_steps + 1) = 64..128
+      clear_kv_cache_on_weight_sync: false   # SkyRL default, written out: a rollout in flight during a weight sync
+                                          # continues with the new weights on the KV cache of the old ones; its
+                                          # log-probs are those of the weights that sampled each token
+
+    epochs: 1
+    max_prompt_length: 4096               # [SkyRL default: 512] longer prompts are DROPPED at load time; the
+                                          # longest prompt here is 1,057 characters
+    max_training_steps: 88                # [SkyRL default: null] floor(5,686 / 64): the whole epoch
+    train_batch_size: 64                  # [SkyRL default: 1024] distinct prompts per step (x 8 samples); x 8 must divide by DP
+    policy_mini_batch_size: 64            # [SkyRL default: 256] one update per batch; async: must equal train_batch_size
+    micro_train_batch_size_per_gpu: 1
+    micro_forward_batch_size_per_gpu: 1
+    max_tokens_per_microbatch: 65536      # [SkyRL default: -1] token-budget micro batches
+    eval_batch_size: 4                    # [SkyRL default: 1024]
+    eval_before_train: false              # [SkyRL default: true]
+    eval_interval: -1                     # [SkyRL default: 5]
+    ckpt_interval: 10                     # [SkyRL default: 10] full FSDP checkpoint every 10 steps (~2.5 h): a resume
+                                          # loses at most 10 steps. Hundreds of GB each, one kept: disk does not grow
+    max_ckpts_to_keep: 1                  # [SkyRL default: -1]
+    hf_save_interval: 10                  # [SkyRL default: -1] HF export at 10, 20, ..., 80 and the end (88): 9 exports,
+                                          # fp32, 120 GB each, all kept: ~1.1 TB (was 4 = ~0.5 TB). bf16 copies for
+                                          # evaluation: tools/to_bf16.sh, then ./check.sh export (an early one may
+                                          # not survive the cast: settings.export_dtype)
+    resume_mode: null                     # [SkyRL default: latest]
+    ckpt_path: ${paths.ckpts}/${skyrl.trainer.project_name}_${derived.served_name}_ckpt
+    export_path: ${paths.exports}/${skyrl.trainer.project_name}
+    log_path: ${paths.logs}
+    logger: console                       # [SkyRL default: wandb]
+    project_name: so_openq_points_async   # so_openq_points: so_openq_points
+    run_name: ${skyrl.trainer.project_name}_lumi_${derived.num_nodes}n_${derived.served_name}_sp${layout.sp}_dp${derived.dp}
+
+  generator:
+    inference_engine:
+      num_engines: ${derived.num_engines}
+      tensor_parallel_size: ${layout.tp}
+      distributed_executor_backend: mp    # [SkyRL default: ray] ray may cause errors here
+      served_model_name: ${derived.served_name}
+      gpu_memory_utilization: 0.8
+      engine_init_kwargs:
+        max_model_len: ${derived.max_model_len}
+    batched: false                        # required: batched=true would judge one completion at a time (and the async trainer refuses it)
+    n_samples_per_prompt: 8               # [SkyRL default: 5] as in the offline rollouts
+    sampling_params:
+      max_generate_length: 61440          # [SkyRL default: 1024] 65,536 - 4,096 for the prompt
+      temperature: 1.0
