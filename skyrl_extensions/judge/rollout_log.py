@@ -17,9 +17,11 @@ fully_async: whether the trainer was SkyRL's fully-async one).
                               it), gen_step, batch_step, generated token count, stop reason (at the cap or not), the
                               reward that came in, the length ramp and penalty, the DAPO overlong term, the final reward
                               (the one the advantage is computed from), and response_sha256 / response_chars of
-                              tokenizer.decode(response_ids, skip_special_tokens=True) (SkyRL guarantees that this is
-                              the text env.step got): equal to the rollout record's response_sha256 when both records
-                              belong to the same response (tools/so_openq_verify.py). It is in step_<step>.
+                              tokenizer.decode(response_ids, skip_special_tokens=True). The env's text (the rollout
+                              record's response and response_sha256) keeps the special tokens (SkyRL's HTTP inference
+                              client decodes with skip_special_tokens=False: it ends in e.g. <|assistant|><|endoftext|>),
+                              the trainer's does not: tools/so_openq_verify.py takes the two records for the same
+                              response when the hashes are equal modulo special tokens. It is in step_<step>.
     id = <run_id>:<batch_step>:<dataset index>:<sample>. The generator hands every env its id and returns the same ids
     with its output (postprocess.RolloutMetaMixin), so the trainer writes the id the env used. A step that is run again
     after a resume appends records with another run_id: nothing is overwritten.

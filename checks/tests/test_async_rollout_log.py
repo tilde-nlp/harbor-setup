@@ -11,7 +11,9 @@ entrypoint.JudgeAsyncTrainer, tools/so_openq_verify.py, tools/so_openq_show.py).
     - a sync step with the new code gives gen_step = batch_step = step and verifies;
     - so_openq_verify passes on a log with stale and never-trained groups, fails on an unmatched record, a partly
       trained group, or a never-trained group of a sync run, and passes on a sync log written before gen_step existed
-      (fixtures/rollout_log_sync_old: 4 rollouts of the smoke run of 2026-12-03, texts cut);
+      (fixtures/rollout_log_sync_old: 4 rollouts of the smoke run of 2026-12-03, prompts and judge texts cut,
+      responses and hashes as written: the env's response keeps the special tokens the trainer's hash leaves out);
+    - the response hashes are compared modulo special tokens, and a different text still fails;
     - a damaged gzip member (crash in the middle of a write, then more records appended) loses only that record.
 The model-free parts need pydantic (judges.py); the train() loop and the real generator need SkyRL and the tokenizer
 of the model dir (CHECK_TEST_MODEL, default ./tildeopen): so in the container.
@@ -195,16 +197,18 @@ def rollout_text(uid, sample):
     return "answer {} {} ".format(uid, sample) + "x" * (3 * int(uid) + 5 * sample)
 
 
-def generate_group(uid, batch_step, n=3, write=None):
+def generate_group(uid, batch_step, n=3, write=None, env_tail=""):
     """One group as an async worker produces it: every env writes its rollout record (into step_<batch_step>), then
-    the generator output with its rollout_log ids. write: which samples' envs get to write (default all)."""
+    the generator output with its rollout_log ids. write: which samples' envs get to write (default all). env_tail:
+    text the env's response has after what the trainer decodes (real runs: "<|assistant|><|endoftext|>", the special
+    tokens SkyRL's HTTP client keeps and decode(..., skip_special_tokens=True) drops)."""
     out = {"response_ids": [], "rewards": [], "env_metrics": [], "stop_reasons": [], "trajectory_ids": None,
            "rollout_log": []}
     for s in range(n):
         text, ok = rollout_text(uid, s), s == 0
         meta = {"step": batch_step, "phase": "train", "index": uid, "sample": s}   # RolloutMetaMixin
         if write is None or s in write:
-            rollout_log.write_rollout({"rollout_meta": meta}, [{"role": "user", "content": "q"}], text, lambda: {
+            rollout_log.write_rollout({"rollout_meta": meta}, [{"role": "user", "content": "q"}], text + env_tail, lambda: {
                 "correctness": [], "chunks": [], "reason": "ok" if ok else "wrong", "reward_env": 1.0 if ok else 0.0,
                 "precheck": {}, "answer_format": {}, "answer": None, "correct_runs": [], "n": None, "bin": None,
                 "penalties": {}, "judge_calls": 0}, 0.1)
@@ -317,6 +321,25 @@ def test_verify_fails_on_an_untrained_group_of_a_sync_run(log):
     problems, s = so_openq_verify.verify(log)
     assert problems == ["{}:1:2:{}: no trainer record (step not finished?)".format(RUN, i) for i in range(3)]
     assert s["same_response"] == 3 and s["staleness"] == {0: 3}
+
+
+def test_response_hash_compared_modulo_special_tokens(log):
+    """Real runs: the env's text ends in special tokens the trainer's decode drops; same response. Other extra text:
+    not the same response."""
+    from skyrl_extensions.judge.so_openq_reward import chunks
+
+    assert so_openq_verify.SPECIAL.pattern == chunks.SPECIAL.pattern          # the env's pattern (a copy in the tool)
+    setup_run(fully_async=False)
+    train_step(Trainer(), 1, [("1", generate_group("1", 1, env_tail="<|assistant|><|endoftext|>"), 1)])
+    problems, s = so_openq_verify.verify(log)
+    assert problems == [] and s["same_response"] == 3, problems
+    train_step(Trainer(), 2, [("2", generate_group("2", 2, env_tail=" and more<|endoftext|>"), 2)])
+    problems, s = so_openq_verify.verify(log)
+    assert len(problems) == 3 and all("NOT the same response" in p for p in problems) and s["same_response"] == 3
+    # a record whose stored response is not the full hashed text: the stored hash only
+    rewrite(log, 1, lambda r: r.update(response=r["response"][:5]) or True if r["record"] == "rollout" else True)
+    problems, _ = so_openq_verify.verify(log, [1])
+    assert len(problems) == 3 and all("NOT the same response" in p for p in problems), problems
 
 
 def test_verify_passes_on_an_old_sync_log(tmp_path):

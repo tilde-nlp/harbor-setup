@@ -18,8 +18,10 @@ For every rollout with both records:
         ramp = clamp((tokens - start) / (end - start), 0, 1)
         applies_to all:      every rollout pays max * ramp, rewards can go below 0
         applies_to correct:  correct answers (verdict ok) pay reward_env - max(0, reward_env - max * ramp), others 0
-  - the two records belong to the same response: the trainer's response_sha256 (its response_ids decoded) equals the
-    env's (the text it judged); the reward alone cannot tell, most rewards are 0
+  - the two records belong to the same response: the trainer's response_sha256 (its response_ids decoded without
+    special tokens) equals the env's (the text it judged, special tokens kept), modulo special tokens: equal to the
+    env's stored hash, or to the hash of its stored response with the special tokens removed (same_response); the
+    reward alone cannot tell, most rewards are 0
   - final reward - env reward = -(length penalty): for every rollout with applies_to all; for correct ones with
     applies_to correct, 0 for the others (minus the DAPO overlong term if that was on); and the reward the trainer
     got = the env's reward. For a rollout whose judge call failed and whose reward was replaced (failed_call neutral)
@@ -32,12 +34,35 @@ Exit code 1 if any check fails.
 import argparse
 import collections
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from skyrl_extensions.judge import rollout_log  # noqa: E402
 
 TOL = 1e-6
+# The env's special-token pattern (skyrl_extensions/judge/so_openq_reward/chunks.py SPECIAL; a copy, as this tool is
+# standard library only and chunks.py imports pydantic; checks/tests/test_async_rollout_log.py keeps them equal).
+SPECIAL = re.compile(r"<\|[^|<>\s]{1,40}\|>")
+# The end of a turn as the model writes it: the only special tokens in almost every response.
+TURN_END = re.compile(r"(?:<\|assistant\|>|<\|endoftext\|>)+\Z")
+
+
+def same_response(r, t):
+    """Whether the trainer record's response hash is the env record's response. The env's text keeps the special
+    tokens (SkyRL's HTTP inference client decodes with skip_special_tokens=False, so it ends in e.g.
+    <|assistant|><|endoftext|>); the trainer hashes decode(response_ids, skip_special_tokens=True). So: equal to the
+    stored hash, or to the hash of the stored full response without special tokens (the judge and reward strip them
+    too), or without only the end-of-turn tail (a model can also write tags like <|extra_17|> that look special but
+    are ordinary tokens, which the trainer's decode keeps). A record whose stored response is not the full hashed
+    text: the stored hash only."""
+    if t["response_sha256"] == r["response_sha256"]:
+        return True
+    text = r.get("response")
+    if not isinstance(text, str) or rollout_log.text_sha256(text) != r["response_sha256"]:
+        return False
+    return t["response_sha256"] in (rollout_log.text_sha256(SPECIAL.sub("", text)),
+                                    rollout_log.text_sha256(TURN_END.sub("", text)))
 
 
 def expected_penalty(reward_env, ok, tokens, lp):
@@ -104,7 +129,7 @@ def verify(d, steps=None):
             s["no_hash"] += 1
             problems.append("{}: the trainer record has no response hash (no tokenizer?): cannot tell that it is the "
                             "same response".format(rid))
-        elif t["response_sha256"] != r["response_sha256"]:
+        elif not same_response(r, t):
             problems.append("{}: NOT the same response: the trainer's decoded response ({} chars) differs from the "
                             "judged one ({} chars)".format(rid, t["response_chars"], r["response_chars"]))
         else:

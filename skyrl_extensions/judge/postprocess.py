@@ -43,9 +43,11 @@ def overlong_penalty(response_length, max_length, buffer_len, factor):
 
 
 def decoded(tokenizer, ids):
-    """The response text from its token ids, as SkyRL made the text the env got: decode(ids, skip_special_tokens=True)
-    (skyrl InferenceEngineOutput: "tokenizer.decode(response_token_ids, skip_special_tokens=True) == responses").
-    None without a tokenizer or when decoding fails (a warning; the log never stops training)."""
+    """The response text from its token ids without special tokens: decode(ids, skip_special_tokens=True). Not exactly
+    the text the env got: SkyRL's HTTP inference client decodes with skip_special_tokens=False
+    (remote_inference_client.py batch_decode), so the env's text keeps them (it ends in e.g.
+    <|assistant|><|endoftext|>; the judge and reward strip them). tools/so_openq_verify.py compares the two hashes
+    modulo special tokens. None without a tokenizer or when decoding fails (a warning; the log never stops training)."""
     if tokenizer is None:
         return None
     try:

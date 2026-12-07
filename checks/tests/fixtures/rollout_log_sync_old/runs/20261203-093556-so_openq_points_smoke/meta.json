@@ -1,4 +1,5 @@
 {
+  "_note": "fixture: 4 rollouts of this smoke run (checks/tests/fixtures/rollout_log_sync_old), prompts and judge texts cut; responses and response hashes as the run wrote them: the env's response keeps special tokens, the trainer's hash does not (so_openq_verify compares modulo special tokens)",
   "run_id": "20261203-093556-so_openq_points_smoke",
   "started": "2026-12-03T09:43:09",
   "reward": {
