@@ -121,7 +121,9 @@ judge:
     failed_call: neutral                  # a sample whose judge call failed: the trainer gives it the mean reward of the
                                           # other 7 of its group (advantage 0); all 8 failed: 0 for all. (or: zero) (package: zero)
     length_penalty:                       # L = generated tokens (off in the package)
-      applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
+      applies_to: correct                 # only correct answers pay it (clamped at 0); wrong / no answer keep 0.
+                                          # (or: all = every rollout, down to -0.2: with it an all-wrong group
+                                          # trained on length alone, notes/SO_OPENQ_TRAINING_PROBLEMS.md problem 1)
       max: 0.2
       start: 512                          # SMOKE (real run: 4,096): L <= 512: no penalty
       end: ${skyrl.generator.sampling_params.max_generate_length}   # SMOKE: 8,192 (real run: 61,440): the full 0.2

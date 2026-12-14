@@ -1,8 +1,9 @@
 """The so_openq length penalty in the trainer hook, without the cluster: made-up rollouts, no model, no torch, no SkyRL.
 judges.SoOpenQ.length_terms is the arithmetic; postprocess.JudgePostprocessMixin is the hook JudgeTrainer runs before
 SkyRL's postprocess_generator_output, which turns generator_output["rewards"] into the per-token rewards the GRPO
-advantage is computed from. Settings: max 0.2, start 4,096, end 61,440, applies_to all (configs/single_step/
-so_openq_points.yaml): every so_openq rollout pays the length term, rewards go below 0; applies_to correct is tested too.
+advantage is computed from. Settings: max 0.2, start 4,096, end 61,440. Most cases use applies_to all (every so_openq
+rollout pays the length term, rewards go below 0: the runs up to 2026-12-08); applies_to correct, what configs/
+single_step/so_openq_points*.yaml use now, is tested too.
 
     python -m unittest -v checks.tests.so_openq_reward.test_length_hook      (from the repo root)
 """

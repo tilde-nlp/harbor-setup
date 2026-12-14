@@ -6,13 +6,16 @@
 #   R_env = 0 for precheck / no answer / wrong answer / failed call, otherwise (judge.reward below)
 #   R_env = 1 - reasoning_penalty[n: 0 | 1-2 | 3-5 | 6+ = 0 | 0.3 | 0.45 | 0.6] - 0.1 (only \boxed{} / <final_answer>
 #       held the answer)
-#   R = R_env - 0.2 * clamp((L - 4,096) / (61,440 - 4,096), 0, 1) for EVERY rollout (length_penalty.applies_to: all),
-#       L = generated tokens of the response. Highest 1.0, lowest correct 0.1, wrong 0 down to -0.2 (at the cap).
+#   R = max(0, R_env - 0.2 * clamp((L - 4,096) / (61,440 - 4,096), 0, 1)) for CORRECT answers only
+#       (length_penalty.applies_to: correct), L = generated tokens of the response; R = R_env = 0 for the others.
+#       Highest 1.0, lowest correct 0.1, never below 0.
 #   The length term is applied by the trainer (real token count): environment/reward_so_openq is before it,
 #   environment/so_openq_reward_final after it; environment/so_openq_length_ramp.
-#   With grpo_norm_by_std, a group of 8 wrong answers whose lengths differ past 4,096 tokens is no longer a zero-
-#   variance group: the small length differences are divided by their own small std, so such a group gets
-#   full-size advantages for being shorter.
+#   Why not applies_to: all (the runs up to 2026-12-08): with grpo_norm_by_std a group of 8 wrong answers whose
+#   lengths differ past 4,096 tokens got full-size advantages for length alone (the longest -2.47, the others
+#   about +0.35, garbage included). With correct, every rollout of an all-wrong group has advantage 0. A long
+#   wrong reply in a group WITH a correct answer still gets a negative advantage on all its tokens
+#   (notes/SO_OPENQ_TRAINING_PROBLEMS.md, problems 1-3 and "Check results").
 #   0 judge calls for precheck / no answer, 1-3 for a wrong answer, 3 + chunks for a correct one (on the 41 parity
 #   rollouts 1.66 per rollout, was 3.17 with all 3 runs every time). A correct answer waits for correctness run 1;
 #   then runs 2 and 3 (one after the other) and its chunk calls run at the same time (chunks_after_first_correct).
@@ -143,7 +146,9 @@ judge:
     failed_call: neutral                  # a sample whose judge call failed: the trainer gives it the mean reward of the
                                           # other 7 of its group (advantage 0); all 8 failed: 0 for all. (or: zero) (package: zero)
     length_penalty:                       # L = generated tokens (off in the package)
-      applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
+      applies_to: correct                 # only correct answers pay it (clamped at 0); wrong / no answer keep 0.
+                                          # (or: all = every rollout, down to -0.2: with it an all-wrong group
+                                          # trained on length alone, notes/SO_OPENQ_TRAINING_PROBLEMS.md problem 1)
       max: 0.2
       start: 4096                         # L <= 4,096: no penalty
       end: ${skyrl.generator.sampling_params.max_generate_length}   # 61,440: the full 0.2

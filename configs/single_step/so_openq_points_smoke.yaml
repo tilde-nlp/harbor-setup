@@ -6,8 +6,9 @@
 #   LENGTH          three values differ from the real run, so that the length penalty fires in a short smoke run:
 #                   generator max_generate_length 8,192 (real: 61,440), length_penalty start 512 (real: 4,096) and
 #                   end 8,192 (= max_generate_length; real: 61,440). With the real values a response needs > 4,096
-#                   tokens before the penalty starts, and few do in 6 steps; here most rollouts (applies_to all:
-#                   wrong ones too) get some of it and capped ones the full 0.2 (wrong ones: -0.2), so the ramp, the trainer records and tools/so_openq_verify.py
+#                   tokens before the penalty starts, and few do in 6 steps; here the correct answers over 512
+#                   tokens (applies_to correct: wrong ones keep 0) get some of it, so the ramp, the trainer
+#                   records and tools/so_openq_verify.py
 #                   are exercised. Rewards are therefore NOT comparable with so_openq_points runs. A step also waits
 #                   at most ~5 min for its longest rollout (8,192 x ~0.038 s), not ~39 min.
 #   slurm           dev-g, 3 h (the dev-g maximum; was standard-g, 40 h). Same 8 nodes: 4 policy + 2 vLLM + 2 judge.
@@ -120,7 +121,9 @@ judge:
     failed_call: neutral                  # a sample whose judge call failed: the trainer gives it the mean reward of the
                                           # other 7 of its group (advantage 0); all 8 failed: 0 for all. (or: zero) (package: zero)
     length_penalty:                       # L = generated tokens (off in the package)
-      applies_to: all                     # every so_openq rollout, wrong ones too: rewards go down to -0.2 (or: correct)
+      applies_to: correct                 # only correct answers pay it (clamped at 0); wrong / no answer keep 0.
+                                          # (or: all = every rollout, down to -0.2: with it an all-wrong group
+                                          # trained on length alone, notes/SO_OPENQ_TRAINING_PROBLEMS.md problem 1)
       max: 0.2
       start: 512                          # SMOKE (real run: 4,096): L <= 512: no penalty
       end: ${skyrl.generator.sampling_params.max_generate_length}   # SMOKE: 8,192 (real run: 61,440): the full 0.2
