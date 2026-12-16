@@ -29,7 +29,8 @@ How to read the evidence:
 
 Problems 1-3 are in the sync config too. The sync run finished 88 steps with rising reward, but collapses of
 this kind are reported after 100-300 steps in setups that looked stable [3][19][27], so 88 clean steps do
-not show that it is safe.
+not show that it is safe. (2026-12-14: the 88 steps were not clean. From step 71 the sync run's short replies
+carry stray foreign words, 11-20% of replies by the end; see "Async run with `applies_to: correct`" below.)
 
 What happened in the async run, for reference: it matched the sync run through step 11 (KL to the reference
 0.0026 at step 10 in both), then drifted about 3x faster (0.022 against 0.007 at step 20). Trainer-side
@@ -259,8 +260,8 @@ where nothing is stale). It did not react to the drift before the collapse.
 - Qi et al. [20] `[research pass]`: under bf16 only GRPO with sequence-level masking stayed stable.
 - SkyRL docs [18] `[research pass]`: "We recommend starting with geometric sequence masking"; defaults
   0.99-1.01 (geometric), 0.5-2.0 (product).
-- Other token bands are much wider: [0.5, 5] in IcePop and INTELLECT-3 [17]. No source ties a tight band to
-  instability.
+- Other token bands are much wider: [0.5, 5] in IcePop and INTELLECT-3 [17]. (2026-12-16: IcePop's own ablation
+  does tie a tighter band to instability, see "Three runs compared".)
 
 **Fixes.**
 
@@ -320,7 +321,7 @@ Readouts to watch (compare `policy/policy_entropy` only between steps with the s
 
 | Readout | Healthy | Warning |
 |---|---|---|
-| `policy/policy_entropy` | flat or falling | steady rise over 10+ steps (async: 0.43 -> 0.65 over steps 2-15) |
+| `policy/policy_entropy` x mb / (mb - padding mb) | about 0.8, flat or falling | above 0.9 (the raw metric counts padding microbatches as 0: see "Three runs compared") |
 | `policy/policy_kl` | slow, near-linear growth | growing about 20% per step |
 | `policy/grad_norm` | 0.3-0.4 | above 1 on steps with a long rollout |
 | `generate/max_assistant_tokens`, rollouts at the cap | rare | cap reached on most steps |
@@ -385,6 +386,100 @@ steps 2-20 as run and 45% under `correct`.
 
 **Check 4 (per-sequence ratio statistics): not done.** No log has per-sequence log-prob ratios; it needs a
 run that logs them.
+
+## Async run with `applies_to: correct` (20261214-141217, job 24484593): same collapse, later
+
+Read on 2026-12-14 at step 34 of 88, job still running. From `metrics.csv` and the rollout log on LUMI;
+scripts in `tmp_analysis/` of the LUMI clone (`weights.py`, `stale.py`, `netpush.py`, `top.py`). Only change
+against the 2026-12-08 async run: `length_penalty.applies_to: correct`.
+
+"Foreign word" = a reply of at most 4,096 tokens with a Latin Extended-A or Cyrillic letter when the prompt
+has none. It catches single stray words in otherwise fluent English, which the gibberish score above (30% of
+a 300-character window) does not. Healthy steps: 0-2% of replies.
+
+- **The fix worked as designed.** No all-wrong group had a nonzero advantage in any step.
+- **It bought about six steps and a better stretch.** KL, entropy and reward followed the sync run through
+  step 29 (KL 0.030 against 0.020, entropy 0.53 against 0.46); raw reward 0.15-0.33 in steps 19-29. Then
+  entropy 0.82, 1.11, 2.22 at steps 30-32 (the 2026-12-08 run passed 2 at step 26), reward 0.14 at 33-34.
+- **The text went first.** Foreign-word replies per training step: 8-10 of ~490 at steps 22-25, then 25, 55,
+  52, 79, 126, 168, 233, 315, 338 at steps 26-34. Trainer entropy was still 0.5-0.7 through step 29.
+- **The sync run has the same disease.** Foreign-word replies there: 0-10 of ~510 per step through step 70
+  (15 at step 65), then 16, 29, 40, 50, 75, 81 at steps 71-76 and 55-102 (11-20%) through step 88. Reward
+  did not fall (0.33 at step 88), which is why it was read as clean. So the
+  collapse is not specific to async; async reaches it about 3x sooner. Exports `global_step_80` and
+  `global_step_88` of the sync run are from the affected stretch.
+- **What was left in the updates.** Rollouts over 4,096 tokens: 0.2-11% of rollouts, 0-50% of the weight per
+  step before step 30 (median about 20%; the three heaviest steps, 20-22, at 39-50%). Rollouts 2+ steps old:
+  about 14% of rollouts, 27-66% of the weight in most steps. One 31,053-token loop was 17% of step 28.
+- **The reward resists the foreign words only weakly.** Short replies with one are judged correct in 16-32%
+  of cases against 27-45% for clean ones (steps 26-34), with mean reward of the correct ones 0.5 against
+  0.8. They still went from 5% to 73% of replies in eight steps.
+- **Not the discriminator: the net push.** Token-weighted mean advantage (sum of advantage x tokens over
+  tokens) is negative in most steps of every run, and more so in the sync run (push down / push up 1.5-2.0)
+  than in this one before the collapse (1.26).
+
+Not established: which of problems 2, 3, 6 (shared by all three runs) starts it, and why async is faster.
+
+## Three runs compared (2026-12-16)
+
+Full logs of all three runs; tables and scripts in `~/so_openq_lumi_logs/analysis3/` (`build.py`, `leak.py`,
+`hazard.py`). Where this section disagrees with the ones above, this one is right.
+
+**Metric correction.** `policy_entropy`, `policy_kl`, `clip_ratio` and the log-prob diff average over all
+microbatches, padding ones (value 0) included. Multiply by
+`num_microbatches / (num_microbatches - num_padding_microbatches)`. The "2x with one microbatch" effect disappears.
+The loss itself is not affected. Corrected entropy:
+
+| Run | Flat near 0.8 until | Then |
+|---|---|---|
+| async 1 (penalty on all) | step 13 | 0.96 at 14, 1.3 at 20, 3.3 at 26, 6.7 at 31 |
+| async 2 (penalty on correct) | step 25 | 0.88 at 26, 1.2 at 30, 2.2 at 32, 3.4 at 34 (cancelled during 35) |
+| sync | never rises | falls to 0.5-0.6 by step 45, still there at 88 |
+
+**The first symptom is a leak from the tail of the vocabulary.** Stray words (non-English script or letters, not in
+the prompt) per 10,000 generated tokens, replies up to 4,096 tokens, by generation step: about 0.1 in every healthy
+step. Async 1 rises from step 14-16, async 2 from 21 (0.2, then 1.8 at 25, 7 at 29, 36 at 34), sync from 70 (0.3,
+then 4.3 at 75), where it stays at 2.5-5 through 88. In async 2 this is 5 steps before the entropy. The words are
+nearly all different (sync 78-88: 2,456 distinct of 2,637), so no word is being learned.
+
+**The runs share this first stage only in part** (`compare.py`, replies up to 4,096 tokens; "derails" = under 80% of the
+60 words after the first stray one are known words):
+
+| Run, generation steps | Replies with a stray word | Stray places that are one word | Derails |
+|---|---|---|---|
+| sync 74-88 | 13-15% | 79-82% | 3% |
+| async 2, 21-24 | 1.8% | 86% | 0% |
+| async 2, 25-27 | 8.5% | 65% | 5% |
+| async 2, 30-32 | 47% | 53% | 13% |
+| async 1, 16-19 | 1.7% | 39% | 10% |
+| async 1, 28-30 | 23% | 24% | 84% |
+
+Sync and the start of async 2 look alike: one wrong word, then fluent text. Async 1 differs from the start: whole
+foreign passages, and entropy up at step 14, before the words. Sync never reached the second stage within 88 steps.
+All sync examples: `sync_stray_words.txt` in the repo root (picked by script and letters, not by probability).
+
+**What does not explain the start.** One dominant rollout: in async 2 steps 21-27 the heaviest is at most 11% of the
+update. Net push: -0.01 there. The all-wrong-group penalty: absent in async 2.
+In sync, single 61,440-token rollouts were 43-51% of steps 60, 66, 68 and 71, just before its leak.
+
+**Reward.** A stray word costs little: async 2 steps 25-27, advantage of such replies 24 positive, 80 zero, 31
+negative, net weight upward. In the other phases the net weight on them is downward, and the leak still grows.
+
+**Band.** `rollout_is` with (0.8, 1.2) drops 1.6-1.7% of tokens at step 1, with no staleness at all. IcePop's default
+[0.5, 5] drops 0.1-0.2%, and its [0.5, 2] "immediately destabilizes training" (arXiv 2510.18855, section 9,
+Ring-mini-2.0, a MoE). Ours also drops corrective updates; `dppo` (in the pinned SkyRL) does not.
+
+**Against blaming the band alone.** `rollout_is` is GLM-5's async loss (2602.15763, checked), and GLM-5 reports that it
+boosts stability. GLM-5 also discards every sample whose oldest weights are too stale; we do not, and rollouts 2+ steps
+old carry 40-46% of the update weight in both async runs before the collapse.
+
+**Closest sources** (quotes re-read 2026-12-16): CWM 2510.02387 section 5.2 (32B dense, async GRPO: rejects any rollout
+with a rare, low-probability token); ZAYA1-8B 2605.05365 appendix E (same symptom; min-p 1e-5); DeepSeek-V3.2 2512.02556
+section 3.1 (top-p plus replayed mask "preserves language consistency"); DVP 2512.23087; DPPO 2602.04879;
+Nemotron-Cascade 2512.13607 table 10 and section 4.3 (sequence-level loss, code-switch penalty).
+
+**Not established:** which async part (band, staleness) makes it start about 50 steps sooner. No log has per-token
+log-probs, so the probability of the stray tokens was not measured.
 
 ## References
 
